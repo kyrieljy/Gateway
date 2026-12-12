@@ -1,0 +1,22 @@
+services:
+  doubao-gateway:
+    networks:
+      - workbuddy
+
+  workbuddy2api:
+    image: "${WORKBUDDY_SIDECAR_IMAGE:?Set a pinned WorkBuddy2API Panel image version or digest}"
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:7863:7863"
+    volumes:
+      - workbuddy-auths:/app/auths
+      - workbuddy-data:/app/data
+    networks:
+      - workbuddy
+
+networks:
+  workbuddy:
+
+volumes:
+  workbuddy-auths:
+  workbuddy-data:

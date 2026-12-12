@@ -1,0 +1,428 @@
+diff --git a/backend/app/api/admin.py b/backend/app/api/admin.py
+index f5fbb1e..d6ee40b 100644
+--- a/backend/app/api/admin.py
++++ b/backend/app/api/admin.py
+@@ -1133,10 +1133,38 @@ async def test_provider(provider_id: str, request: Request, session: Session = D
+             response = await client.post(provider.base_url, headers=headers, json=payload)
+             response.raise_for_status()
+         latency = int((perf_counter() - started) * 1000)
++        if provider.adapter == "openai_chat":
++            try:
++                content = response.json()["choices"][0]["message"]["content"]
++                if isinstance(content, list):
++                    content = "".join(
++                        part["text"] for part in content
++                        if isinstance(part, dict) and isinstance(part.get("text"), str)
++                    )
++                if not isinstance(content, str) or not content.strip():
++                    raise ValueError()
++            except (ValueError, TypeError, KeyError, IndexError):
++                return ProviderTestOut(ok=False, latency_ms=latency, message="响应校验失败：缺少有效的聊天内容")
+         return ProviderTestOut(ok=True, latency_ms=latency, message="连通测试成功")
+-    except httpx.HTTPError as exc:
++    except httpx.HTTPStatusError as exc:
+         latency = int((perf_counter() - started) * 1000)
+-        return ProviderTestOut(ok=False, latency_ms=latency, message=f"连通测试失败：{type(exc).__name__}")
++        detail = f"HTTP {exc.response.status_code}"
++        if provider.code == "doubao-gateway":
++            try:
++                code = exc.response.json()["error"]["code"]
++            except (ValueError, TypeError, KeyError):
++                code = None
++            if code in (
++                "unauthorized", "l1_disabled", "needs_login", "circuit_open",
++                "l1_timeout", "l2_timeout", "l2_unconfigured", "l2_http_error",
++                "l2_network_error", "invalid_json", "upstream_rate_limited",
++                "upstream_content_filtered",
++            ):
++                detail = f"{detail} ({code})"
++        return ProviderTestOut(ok=False, latency_ms=latency, message=f"连通测试失败：{detail}")
++    except httpx.RequestError as exc:
++        latency = int((perf_counter() - started) * 1000)
++        return ProviderTestOut(ok=False, latency_ms=latency, message=f"网络连接失败：{type(exc).__name__}")
+ 
+ 
+ @router.post("/provider-groups/{group_key}/health-check")
+diff --git a/backend/app/seed.py b/backend/app/seed.py
+index 11b182a..5790c81 100644
+--- a/backend/app/seed.py
++++ b/backend/app/seed.py
+@@ -44,6 +44,17 @@ AUXILIARY_PROMPT_PRESETS = [
+ 
+ 
+ PROVIDER_PRESETS = [
++    {
++        "code": "doubao-gateway",
++        "label": "Doubao Gateway",
++        "capability": "llm",
++        "adapter": "openai_chat",
++        "base_url": "http://127.0.0.1:8787/v1/chat/completions",
++        "model_name": "doubao-gateway",
++        "is_default": False,
++        "is_fallback": False,
++        "config": {"temperature": 0.2, "timeout_seconds": 225, "max_retries": 0, "response_format": "json_object"},
++    },
+     {
+         "code": "doubao-seed-2-0-mini",
+         "label": "Doubao Seed 2.0 Mini",
+@@ -189,9 +200,7 @@ LEGACY_MEDIA_PROVIDER_CODES = {
+     LEGACY_VIDEO_PROVIDER_CODE,
+ }
+ 
+-# Preserve the existing LLM presets exactly, then replace image/video presets with
+-# the new 9-provider media catalog.
+-PROVIDER_PRESETS = PROVIDER_PRESETS[:3] + media_provider_presets()
++PROVIDER_PRESETS = [preset for preset in PROVIDER_PRESETS if preset["capability"] == "llm"] + media_provider_presets()
+ 
+ 
+ def _preset_parameter_keys(config: dict) -> set[str]:
+@@ -303,12 +312,15 @@ def seed_database(session: Session, *, admin_phone: str = "18928268686", product
+     for preset in PROVIDER_PRESETS:
+         existing = session.scalar(select(Provider).where(Provider.code == preset["code"]))
+         if existing:
++            if preset["code"] == "doubao-gateway":
++                continue
+             existing.label = preset["label"]
+             existing.adapter = preset["adapter"]
+             existing.base_url = preset["base_url"]
+             existing.model_name = preset["model_name"]
+-            existing.is_default = preset["is_default"]
+-            existing.is_fallback = preset["is_fallback"]
++            if preset["capability"] != "llm":
++                existing.is_default = preset["is_default"]
++                existing.is_fallback = preset["is_fallback"]
+             if preset["capability"] in {"image", "video"}:
+                 existing_config = json.loads(existing.config_json or "{}")
+                 existing_roles = normalize_route_roles(existing_config.get("route_roles"))
+diff --git a/backend/app/services/prompt_contract.py b/backend/app/services/prompt_contract.py
+index 8d91448..a48de37 100644
+--- a/backend/app/services/prompt_contract.py
++++ b/backend/app/services/prompt_contract.py
+@@ -125,7 +125,28 @@ def expand_custom_types(custom_counts: dict[str, Any] | None) -> list[str]:
+ def append_runtime_contract(
+     source: str, expected_count: int, *, custom_types: list[str] | None = None
+ ) -> str:
+-    contract = f"{source.rstrip()}\n\n---\n\n{JSON_OUTPUT_CONTRACT}\n必须恰好输出 {expected_count} 项。\n"
++    format_priority = (
++        "接口输出格式以本节为最高优先级。仅返回一个完整的 JSON 对象。"
++        "核心提示词中的纯文本结构仅作为字段内容参考。"
++        "把画面需求写入 picture_requirement，把文案需求写入 copywriting_requirements。"
++        "比例写入 picture_requirement。不得在 JSON 外输出标题、分隔线或解释。"
++    )
++    newline = "\r\n" if "\r\n" in source else "\n"
++    plain_heading = f"7. 输出格式{newline}每张图必须按以下纯文本结构输出："
++    before, separator, legacy = source.partition(plain_heading)
++    if separator:
++        _, next_heading, rest = legacy.partition(f"{newline}7.1 输出语言")
++        if next_heading:
++            source = (
++                before + "7. 输出格式\n" + format_priority
++                + "\n每项 JSON 字段应保留画面、文案和画面比例的要求。\n"
++                + next_heading + rest
++            )
++
++    contract = (
++        f"{format_priority}\n\n{source.rstrip()}\n\n---\n\n"
++        f"{format_priority}\n{JSON_OUTPUT_CONTRACT}\n必须恰好输出 {expected_count} 项。\n"
++    )
+     if custom_types is not None:
+         contract += (
+             "\n自定义套图以本次分配为准，覆盖前文的默认套图和主图顺序示例。"
+diff --git a/backend/tests/test_admin_api.py b/backend/tests/test_admin_api.py
+index 27422e7..31f160b 100644
+--- a/backend/tests/test_admin_api.py
++++ b/backend/tests/test_admin_api.py
+@@ -2,6 +2,7 @@ import json
+ from datetime import timedelta
+ from io import BytesIO
+ 
++import httpx
+ from PIL import Image
+ from sqlalchemy import select
+ 
+@@ -422,3 +423,34 @@ def test_full_chain_prompt_test_creates_admin_only_generation_job(client, monkey
+     assert scheduled == [result["related_job_id"]]
+     history = client.get("/api/v1/generation-jobs").json()
+     assert all(job["id"] != result["related_job_id"] for job in history)
++
++
++
++def test_doubao_gateway_validates_completion_and_redacts_http_errors(client, monkeypatch) -> None:
++    providers = client.get("/api/v1/admin/providers").json()
++    gateway = next(item for item in providers if item["code"] == "doubao-gateway")
++    url = f"/api/v1/admin/providers/{gateway['id']}"
++    assert client.patch(url, json={"api_key": "local-gateway-test"}).status_code == 200
++
++    replies = iter([
++        httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]}),
++        httpx.Response(200, json={"choices": []}),
++        httpx.Response(503, json={"error": {"code": "l2_unconfigured", "message": "private diagnostic"}}),
++    ])
++
++    def upstream(request):
++        assert request.headers["Authorization"] == "Bearer local-gateway-test"
++        assert json.loads(request.content)["model"] == "doubao-gateway"
++        return next(replies)
++
++    monkeypatch.setattr(
++        admin_api, "build_async_http_client",
++        lambda timeout: httpx.AsyncClient(transport=httpx.MockTransport(upstream), timeout=timeout),
++    )
++    success = client.post(f"{url}/test").json()
++    assert success["ok"] is True
++    assert client.post(f"{url}/test").json()["ok"] is False
++    failure = client.post(f"{url}/test").json()
++    assert failure["ok"] is False
++    assert "HTTP 503 (l2_unconfigured)" in failure["message"]
++    assert "private diagnostic" not in str(failure)
+diff --git a/backend/tests/test_contract.py b/backend/tests/test_contract.py
+index 62d0d08..59c1b52 100644
+--- a/backend/tests/test_contract.py
++++ b/backend/tests/test_contract.py
+@@ -64,7 +64,9 @@ def test_runtime_contract_is_appended_without_mutating_source() -> None:
+     combined = append_runtime_contract(original, expected_count=8)
+ 
+     assert original == "核心 Meta Prompt 原文\n"
+-    assert combined.startswith(original)
++    assert combined.startswith("接口输出格式以本节为最高优先级")
++    assert original in combined
++    assert "核心提示词中的纯文本结构仅作为字段内容参考" in combined
+     assert JSON_OUTPUT_CONTRACT in combined
+     assert "必须恰好输出 8 项" in combined
+ 
+diff --git a/backend/tests/test_security_and_seed.py b/backend/tests/test_security_and_seed.py
+index f8f4b8d..cdc84b5 100644
+--- a/backend/tests/test_security_and_seed.py
++++ b/backend/tests/test_security_and_seed.py
+@@ -64,7 +64,7 @@ def test_seed_creates_molink26_and_versioned_assets(client) -> None:
+         workflow = session.scalar(select(Workflow).where(Workflow.code == "product-suite-v1"))
+         workflows = session.scalars(select(Workflow).order_by(Workflow.code)).all()
+ 
+-        assert len(providers) == 3 + len(media_provider_presets())
++        assert len(providers) == 4 + len(media_provider_presets())
+         assert all(provider.enabled is False for provider in providers)
+         assert not any(provider.code.startswith("yunwu-") for provider in providers)
+         assert VIDEO_PROVIDER_CODE not in {provider.code for provider in providers}
+@@ -206,7 +206,7 @@ def test_seed_migrates_legacy_video_provider_without_duplicate_insert(client) ->
+         assert current_video.adapter == "hellobabygo_video_generation"
+         assert provider_config(current_video)["hidden_legacy"] is True
+         assert provider_route_roles(current_video) == {}
+-        assert len(providers) == 3 + len(media_provider_presets()) + 1
++        assert len(providers) == 4 + len(media_provider_presets()) + 1
+ 
+ 
+ def test_seed_upgrades_legacy_copywriting_prompt_once(client) -> None:
+@@ -229,3 +229,34 @@ def test_seed_upgrades_legacy_copywriting_prompt_once(client) -> None:
+         seed_database(session)
+         versions = session.scalars(select(PromptVersion).where(PromptVersion.prompt_id == prompt.id)).all()
+         assert len(versions) == 2
++
++
++
++def test_doubao_gateway_seed_preserves_operator_configuration(client) -> None:
++    with client.app.state.session_factory() as session:
++        gateway = session.scalar(select(Provider).where(Provider.code == "doubao-gateway"))
++        original = session.scalar(select(Provider).where(Provider.code == "doubao-seed-2-0-mini"))
++        assert gateway.enabled is False
++        assert gateway.adapter == "openai_chat"
++        assert provider_config(gateway)["max_retries"] == 0
++
++        gateway.base_url = "http://doubao-gateway:8787/v1/chat/completions"
++        gateway.model_name = "doubao-official-only"
++        gateway.label = "Local gateway"
++        gateway.enabled = True
++        gateway.is_default = True
++        gateway.config_json = json.dumps({"route_roles": {"llm": "primary"}, "timeout_seconds": 95})
++        original.is_default = False
++        original.is_fallback = True
++        session.commit()
++
++        seed_database(session)
++        session.refresh(gateway)
++        session.refresh(original)
++        assert gateway.base_url == "http://doubao-gateway:8787/v1/chat/completions"
++        assert gateway.label == "Local gateway"
++        assert gateway.model_name == "doubao-official-only"
++        assert gateway.enabled and gateway.is_default
++        assert provider_route_roles(gateway) == {"llm": "primary"}
++        assert provider_config(gateway)["timeout_seconds"] == 95
++        assert not original.is_default and original.is_fallback
+diff --git a/frontend/src/api/client.test.ts b/frontend/src/api/client.test.ts
+index 3427e93..1574772 100644
+--- a/frontend/src/api/client.test.ts
++++ b/frontend/src/api/client.test.ts
+@@ -14,7 +14,7 @@ vi.mock('axios', async importOriginal => {
+   }
+ })
+ 
+-import { api, getAuthMeApi, observeAuthSession } from './client'
++import { api, assistCopywriting, createPromptTestRun, getAuthMeApi, observeAuthSession } from './client'
+ 
+ function response(config: InternalAxiosRequestConfig, data: unknown, status = 200) {
+   return { config, data, status, statusText: String(status), headers: {} }
+@@ -89,3 +89,19 @@ describe('automatic session recovery', () => {
+     }
+   })
+ })
++
++
++it('allows the multi-step copywriting flow and LLM prompt test to outlast routine requests', async () => {
++  adapter.mockReset()
++  adapter.mockImplementation(async config => response(config, {}))
++  await assistCopywriting({
++    asset_ids: [], platform: 'amazon', market: 'US', language: 'Chinese', selling_points: '', dry_run: false,
++  })
++  await createPromptTestRun('prompt', { test_type: 'llm_output' })
++  await createPromptTestRun('prompt', { test_type: 'full_chain' })
++  expect(adapter.mock.calls.map(([config]) => [config.url, config.timeout])).toEqual([
++    ['/copywriting-assist', 900_000],
++    ['/admin/prompts/prompt/test-runs', 900_000],
++    ['/admin/prompts/prompt/test-runs', 20_000],
++  ])
++})
+diff --git a/frontend/src/api/client.ts b/frontend/src/api/client.ts
+index a122b69..67af3f3 100644
+--- a/frontend/src/api/client.ts
++++ b/frontend/src/api/client.ts
+@@ -500,11 +500,11 @@ export async function assistCopywriting(payload: {
+   selling_points: string
+   dry_run: boolean
+ }): Promise<{ record_id?: string | null; selling_points: string; dry_run: boolean; provider_code: string | null }> {
+-  return (await api.post('/copywriting-assist', payload)).data
++  return (await api.post('/copywriting-assist', payload, { timeout: GENERATION_REQUEST_TIMEOUT_MS })).data
+ }
+ 
+ export async function assistVideoCopywriting(payload: Record<string, unknown>): Promise<{ selling_points: string; dry_run: boolean; provider_code: string | null }> {
+-  return (await api.post('/video-copywriting-assist', payload)).data
++  return (await api.post('/video-copywriting-assist', payload, { timeout: GENERATION_REQUEST_TIMEOUT_MS })).data
+ }
+ 
+ export async function createVideoJob(payload: Record<string, unknown>): Promise<VideoJob> {
+@@ -594,7 +594,8 @@ export async function createBatchValidationFixtures(businessType: BatchBusinessT
+ }
+ 
+ export async function createPromptTestRun(promptId: string, payload: Record<string, unknown>): Promise<PromptTestRun> {
+-  return (await api.post(`/admin/prompts/${promptId}/test-runs`, payload)).data
++  const options = payload.test_type === 'llm_output' ? { timeout: GENERATION_REQUEST_TIMEOUT_MS } : undefined
++  return (await api.post(`/admin/prompts/${promptId}/test-runs`, payload, options)).data
+ }
+ 
+ export async function getPromptTestRun(id: string): Promise<PromptTestRun> {
+diff --git a/frontend/src/features/admin/AdminView.vue b/frontend/src/features/admin/AdminView.vue
+index dfc1bb6..935195a 100644
+--- a/frontend/src/features/admin/AdminView.vue
++++ b/frontend/src/features/admin/AdminView.vue
+@@ -16,7 +16,7 @@ import CommercialCatalogPanel from './CommercialCatalogPanel.vue'
+ import EnterpriseLeadsPanel from './EnterpriseLeadsPanel.vue'
+ import UserFeedbackPanel from './UserFeedbackPanel.vue'
+ import AnnouncementAdminPanel from './AnnouncementAdminPanel.vue'
+-import { api, assistCopywriting, assistVideoCopywriting, userFacingApiErrorMessage } from '../../api/client'
++import { api, assistCopywriting, assistVideoCopywriting, createPromptTestRun, userFacingApiErrorMessage } from '../../api/client'
+ import UserImageHistory from './UserImageHistory.vue'
+ import LinkParserPanel from './LinkParserPanel.vue'
+ import SensitiveWordsPanel from './SensitiveWordsPanel.vue'
+@@ -276,7 +276,51 @@ function setPromptAiTargetValue(value:string){if(promptDetail.value?.code==='con
+ async function runPromptAiWrite(){if(!promptCanAiRewrite.value)return;promptAiWriting.value=true;try{const asset_ids=promptTestAssets.value.map((asset:any)=>asset.id);const text=promptAiTargetValue();const result=promptIsVideo.value?await assistVideoCopywriting({asset_ids,platform:promptTestInputs.value.platform,market:promptTestInputs.value.market,country:promptTestInputs.value.country,language:promptTestInputs.value.language,selling_points:text,video_types:[promptTestInputs.value.video_type],dry_run:false}):await assistCopywriting({asset_ids,platform:promptTestInputs.value.platform,market:promptTestInputs.value.market,language:promptTestInputs.value.language,selling_points:text,dry_run:false});promptAiSuggestion.value=result.selling_points;promptAiSuggestionEditing.value=false;promptAiWriteOpen.value=true}catch(error:any){message.error(adminApiErrorMessage(error,'AI 转写失败，请检查语言模型配置'))}finally{promptAiWriting.value=false}}
+ async function regeneratePromptAiWrite(){await runPromptAiWrite()}
+ function applyPromptAiSuggestion(){if(!promptAiSuggestion.value.trim())return message.warning('AI 转写内容为空，请重新生成');setPromptAiTargetValue(promptAiSuggestion.value.trim());promptAiWriteOpen.value=false;promptAiSuggestionEditing.value=false;message.success('AI 转写已确认回填')}
+-async function runPromptTest(testType:'llm_output'|'full_chain'){if(!promptDetail.value)return;if(promptIsClone.value&&(promptCloneSourceBusy.value||cloneParsing(promptCloneDraft.value))){message.warning('请等待参考链接解析完成');return}if(promptIsClone.value&&!promptCloneReferences.value.length){message.warning('请选择至少一张参考图');return}if(testType==='full_chain'&&!promptSupportsFullChain.value){message.warning('当前提示词只支持 LLM 输出测试');return}if(testType==='full_chain'&&!(promptIsClone.value?promptCloneReferences.value.length:promptTestAssets.value.length)){message.warning('完整链路测试至少需要上传一张样例商品图');return}const flag=testType==='full_chain'?promptFullTesting:promptTesting;flag.value=true;try{const run=(await api.post(`/admin/prompts/${promptDetail.value.id}/test-runs`,{test_type:testType,prompt_content:promptContent.value,inputs:promptTestInputsPayload()})).data;promptTestResult.value=run;await loadPromptTestRuns();message.success(testType==='full_chain'?'完整链路测试已开始':'LLM 试跑完成');if(testType==='full_chain')pollPromptTestRun(run.id)}catch(error:any){message.error(adminApiErrorMessage(error,'提示词测试失败'))}finally{flag.value=false}}
++async function runPromptTest(testType: 'llm_output' | 'full_chain') {
++  const prompt = promptDetail.value
++  if (!prompt || promptTesting.value || promptFullTesting.value) return
++  if (promptIsClone.value && (promptCloneSourceBusy.value || cloneParsing(promptCloneDraft.value))) {
++    message.warning('请等待参考链接解析完成')
++    return
++  }
++  if (promptIsClone.value && !promptCloneReferences.value.length) {
++    message.warning('请选择至少一张参考图')
++    return
++  }
++  const fullChain = testType === 'full_chain'
++  if (fullChain && !promptSupportsFullChain.value) {
++    message.warning('当前提示词只支持 LLM 输出测试')
++    return
++  }
++  if (fullChain && !(promptIsClone.value ? promptCloneReferences.value.length : promptTestAssets.value.length)) {
++    message.warning('完整链路测试至少需要上传一张样例商品图')
++    return
++  }
++  const flag = fullChain ? promptFullTesting : promptTesting
++  flag.value = true
++  try {
++    const run = await createPromptTestRun(prompt.id, {
++      test_type: testType,
++      prompt_content: promptContent.value,
++      inputs: promptTestInputsPayload(),
++    })
++    if (promptDetail.value?.id !== prompt.id) return
++    promptTestResult.value = run
++    await loadPromptTestRuns()
++    if (fullChain) {
++      message.success('完整链路测试已开始')
++      pollPromptTestRun(run.id)
++    } else if (run.status === 'succeeded') {
++      message.success('LLM 试跑完成')
++    } else {
++      message.error(run.error || 'LLM 试跑失败')
++    }
++  } catch (error: any) {
++    message.error(adminApiErrorMessage(error, '提示词测试失败'))
++  } finally {
++    flag.value = false
++  }
++}
+ async function pollPromptTestRun(id:string){clearPromptTestPoll();try{const run=(await api.get(`/admin/prompt-test-runs/${id}`)).data;promptTestResult.value=run;await loadPromptTestRuns();if(['queued','running'].includes(run.status)){promptTestPollTimer=setTimeout(()=>pollPromptTestRun(id),2000)}else{message[run.status==='succeeded'?'success':'error'](run.status==='succeeded'?'后台测试已完成':run.error||'后台测试失败')}}catch{promptTestPollTimer=setTimeout(()=>pollPromptTestRun(id),3000)}}
+ function promptTestTypeLabel(type:string){return type==='full_chain'?'完整链路':'LLM 输出'}
+ function promptTestStatusLabel(status:string){return status==='succeeded'?'成功':status==='failed'?'失败':status==='partial_failed'?'部分失败':status==='running'?'运行中':'排队中'}
+diff --git a/frontend/src/features/admin/provider-display.test.ts b/frontend/src/features/admin/provider-display.test.ts
+index 91a07c6..9c3f135 100644
+--- a/frontend/src/features/admin/provider-display.test.ts
++++ b/frontend/src/features/admin/provider-display.test.ts
+@@ -321,7 +321,7 @@ describe('provider business display', () => {
+   it('renders a prompt test workbench wired to current editor content', () => {
+     expect(adminSource).toContain('/admin/prompts/${promptDetail.value.id}/test-runs')
+     expect(adminSource).toContain('/admin/prompt-test-runs/${id}')
+-    expect(adminSource).toContain('prompt_content:promptContent.value')
++    expect(adminSource).toMatch(/prompt_content:\s*promptContent\.value/)
+     expect(adminSource).toContain("runPromptTest('llm_output')")
+     expect(adminSource).toContain("runPromptTest('full_chain')")
+     expect(adminSource).toContain("fullChainPromptCodes=['ecommerce-meta','ecommerce-video-meta-15s','aplus-meta','clone-style','clone-faithful']")
+diff --git a/frontend/src/features/workspace/APlusPhasePanel.vue b/frontend/src/features/workspace/APlusPhasePanel.vue
+index 7c65b51..0a292e1 100644
+--- a/frontend/src/features/workspace/APlusPhasePanel.vue
++++ b/frontend/src/features/workspace/APlusPhasePanel.vue
+@@ -688,7 +688,7 @@ function toggleAdvancedTarget(target: 'web' | 'mobile') {
+ }
+ 
+ async function aiWrite() {
+-  if (!assets.value.length || requireAuthForModelAction()) return
++  if (helping.value || !assets.value.length || requireAuthForModelAction()) return
+   const current = taskSession.checkpoint()
+   trackAplusEvent('aplus_ai_copywriting_click', 'click', 'ai_copywriting', { asset_count: assets.value.length })
+   helping.value = true
+diff --git a/frontend/src/features/workspace/BatchHostingModal.vue b/frontend/src/features/workspace/BatchHostingModal.vue
+index 00ebe21..51ef917 100644
+--- a/frontend/src/features/workspace/BatchHostingModal.vue
++++ b/frontend/src/features/workspace/BatchHostingModal.vue
+@@ -544,7 +544,7 @@ async function uploadTaskFiles(index: number, files: File[]) {
+ async function aiWriteTask(index: number) {
+   if (requireAuthForModelAction()) return
+   const task = tasks.value[index]
+-  if (!task) return
++  if (!task || task.aiWriting) return
+   trackBatchEvent('batch_ai_copywriting_click', 'click', { task_index: index, asset_count: task.assets.length })
+   const taskId = task.id
+   const current = session.checkpoint()
+diff --git a/frontend/src/features/workspace/WorkspaceView.vue b/frontend/src/features/workspace/WorkspaceView.vue
+index 51efa15..9eab3aa 100644
+--- a/frontend/src/features/workspace/WorkspaceView.vue
++++ b/frontend/src/features/workspace/WorkspaceView.vue
+@@ -897,7 +897,7 @@ async function useSample() {
+   finally { if (current()) uploading.value = false }
+ }
+ async function aiWrite() {
+-  if (!assets.value.length || requireAuthForModelAction()) return
++  if (helping.value || !assets.value.length || requireAuthForModelAction()) return
+   const current = suiteSession.checkpoint()
+   trackSuiteEvent('suite_ai_copywriting_click', 'click', 'ai_copywriting', { asset_count: assets.value.length })
+   helping.value = true

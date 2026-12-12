@@ -1,0 +1,17 @@
+{
+  "new_chat": "#new-chat",
+  "composer": "#composer",
+  "send": "#send",
+  "file_input": "input[type=file]",
+  "uploaded_image": ".preview",
+  "assistant_message": ".assistant",
+  "assistant_content": "pre",
+  "generating": "#stop",
+  "message_complete": ".done",
+  "login_required": "#login-required",
+  "verification_required": "#verification-required, #captcha_container",
+  "rate_limited": "#rate-limited",
+  "content_filtered": "#content-filtered",
+  "send_failed": "#send-failed",
+  "stop_generation": "#stop"
+}

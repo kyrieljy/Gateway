@@ -1,0 +1,25 @@
+services:
+  doubao-gateway:
+    networks:
+      - trae
+
+  trae2api-hub:
+    image: "${TRAE_SIDECAR_IMAGE:?Set an explicit Trae2API-Hub release image or digest}"
+    restart: unless-stopped
+    environment:
+      API_KEY: "${TRAE_API_KEY:?Set the dedicated Trae sidecar API key}"
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:8791:8791"
+    volumes:
+      - trae-accounts:/app/accounts
+      - trae-usage:/app/usage
+    networks:
+      - trae
+
+networks:
+  trae:
+
+volumes:
+  trae-accounts:
+  trae-usage:

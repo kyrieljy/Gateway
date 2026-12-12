@@ -1,0 +1,9 @@
+**
+!app/
+!app/**/*.py
+!scripts/
+!scripts/__init__.py
+!scripts/login_local.py
+!requirements.txt
+!deploy/
+!deploy/start-vnc.sh

@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Local chat fixture</title></head>
+<body>
+<div id="notice"></div>
+<button id="new-chat">New chat</button>
+<textarea id="composer" aria-label="Message"></textarea>
+<input type="file" multiple accept="image/jpeg">
+<div id="previews"></div>
+<button id="send">Send</button>
+<button id="stop" hidden>Stop</button>
+<div id="messages"></div>
+<script>
+const fixture = __FIXTURE__;
+const composer = document.querySelector("#composer");
+const input = document.querySelector("input");
+const messages = document.querySelector("#messages");
+const stop = document.querySelector("#stop");
+const previews = document.querySelector("#previews");
+const send = document.querySelector("#send");
+const old = document.createElement("article");
+old.className = "assistant";
+old.textContent = "Old conversation";
+messages.append(old);
+if (fixture.mode === "login") {
+    document.querySelector("#notice").textContent = "Login required";
+    document.querySelector("#notice").id = "login-required";
+} else if (fixture.mode === "verification") {
+    document.querySelector("#notice").textContent = "Verification required";
+    document.querySelector("#notice").id = "verification-required";
+} else if (fixture.mode === "selectors") {
+    document.querySelector("#new-chat").remove();
+}
+document.querySelector("#new-chat")?.addEventListener("click", () => {
+    composer.value = "";
+    messages.replaceChildren();
+});
+input.addEventListener("change", () => {
+    previews.replaceChildren();
+    for (const file of input.files) {
+        const preview = document.createElement("span");
+        preview.className = "preview";
+        preview.textContent = file.name;
+        previews.append(preview);
+    }
+});
+send.addEventListener("click", () => {
+    stop.hidden = false;
+    if (fixture.mode === "stall") return;
+    if (fixture.mode === "captcha-after-send") {
+        const notice = document.querySelector("#notice");
+        notice.id = "captcha_container";
+        notice.textContent = "Verification required";
+        const failure = document.createElement("span");
+        failure.id = "send-failed";
+        failure.textContent = "Send failed";
+        messages.append(failure);
+        return;
+    }
+    const match = composer.value.match(/CASE:([a-z-]+)/);
+    const repairing = composer.value.startsWith("上一条套图策划的 JSON 语法有误");
+    const scenario = repairing ? "meta" : match?.[1];
+    const expected = fixture.replies[scenario];
+    const marker = composer.value.match(/POOL-MARK:([A-Za-z0-9-]+)/)?.[1];
+    let answer = fixture.mode === "invalid" ? "Malformed reply" : (marker || expected);
+    if (fixture.mode === "repair-json" && !repairing) answer = '{"broken":true,}';
+    const article = document.createElement("article");
+    article.className = "assistant";
+    const content = document.createElement("pre");
+    content.textContent = "{";
+    article.append(content);
+    messages.append(article);
+    setTimeout(() => {
+        const validUpload = fixture.images[scenario] === input.files.length;
+        const split = validUpload && scenario === "meta" && answer.indexOf(",") + 1;
+        content.textContent = validUpload ? (split ? answer.slice(0, split) : answer) : "Wrong attachment count";
+        if (validUpload && scenario === "vision" && fixture.mode === "ready") {
+            const code = document.createElement("code");
+            code.textContent = answer;
+            content.replaceChildren(document.createTextNode("[Result]\n"), code);
+        }
+        if (split) {
+            const continuation = document.createElement("pre");
+            continuation.textContent = answer.slice(split);
+            article.append(continuation);
+        }
+        const done = document.createElement("span");
+        done.className = "done";
+        done.textContent = "Complete";
+        article.append(done);
+        stop.hidden = true;
+    }, fixture.delay);
+});
+</script>
+</body>
+</html>
