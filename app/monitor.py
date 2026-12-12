@@ -232,12 +232,15 @@ class Monitor:
                 for delay in (0, 1, 2):
                     time.sleep(delay)
                     log = self.api("/credit_log", params=params)
-                    if sum(int(row["credit"]) for row in log.get("by_source", [])
-                           if row["key"] == "task") >= confirmed:
+                    logged_tasks = sum(int(row["credit"]) for row in log.get("by_source", [])
+                                       if row["key"] == "task")
+                    if logged_tasks >= confirmed:
                         s["income"] = f"{int(log['total'])} 积分"
                         break
                 else:
-                    s["income"] = f"已确认至少 {confirmed} 积分，流水同步中"
+                    # A receipt from another panel may never enter this panel's local ledger.
+                    minimum = int(log["total"]) - logged_tasks + confirmed
+                    s["income"] = f"至少 {minimum} 积分（含领奖回执）"
                 for row in log.get("by_source", []):
                     if row["key"] == "checkin":
                         s["checkin"] += f"（+{int(row['credit'])} 积分）"

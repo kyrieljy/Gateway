@@ -86,6 +86,20 @@ def test_tasks_and_schedule(worker):
     assert len(cards) == 4
 
 
+def test_migrated_claims_include_other_income_without_double_counting(worker, monkeypatch):
+    m, _, _, _ = worker
+    api = m.api
+
+    def partial(path, *args, **kwargs):
+        if path == "/credit_log":
+            return {"total": 150, "by_source": [{"key": "checkin", "credit": 100},
+                                                {"key": "task", "credit": 50}]}
+        return api(path, *args, **kwargs)
+
+    monkeypatch.setattr(m, "api", partial)
+    assert m.inspect(DT, True)["income"] == "至少 210 积分（含领奖回执）"
+
+
 def test_utc_panel_yesterday_flag_does_not_skip_morning(worker):
     m, panel, _, calls = worker
     panel["accounts"][0]["checkin_done"] = True
