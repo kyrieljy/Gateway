@@ -198,7 +198,9 @@ class Monitor:
         if not personal:
             s["checkin"] = s["tasks"] = "该账号不适用"
         else:
-            if a.get("checkin_done"):
+            # A UTC panel can still be reporting yesterday's check-in before 08:00 CST.
+            # The per-account check-in endpoint also confirms already-signed days.
+            if a.get("checkin_done") and dt.hour >= 8:
                 state["signed"] = True
             if (not state.get("signed") and enabled(self.env, "WORKBUDDY_CHECKIN_ENABLED")
                     and (manual or (due and state["tries"] < 2))):

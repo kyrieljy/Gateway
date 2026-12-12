@@ -86,6 +86,15 @@ def test_tasks_and_schedule(worker):
     assert len(cards) == 4
 
 
+def test_utc_panel_yesterday_flag_does_not_skip_morning(worker):
+    m, panel, _, calls = worker
+    panel["accounts"][0]["checkin_done"] = True
+    m.inspect(DT - timedelta(minutes=30), False)
+    panel["accounts"][0]["checkin_done"] = False
+    assert m.inspect(DT, False)["checkin"] == "已签到"
+    assert sum(p.endswith("/checkin") for p in calls) == 1
+
+
 def test_alerts(worker):
     m, panel, cards, _ = worker
     panel["balance"] = 0
