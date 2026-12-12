@@ -15,6 +15,7 @@ from starlette.requests import ClientDisconnect
 from .config import Settings
 from .errors import GatewayError
 from .media import MAX_BODY_BYTES, prepare_images
+from .monitor_store import Recorder, Store, now
 from .replay import ReplayWindow
 from .router import GatewayRouter, before_deadline
 from .schemas import MODELS, ChatRequest
@@ -97,11 +98,17 @@ def create_app(
             trae = TraeUpstream(settings, trae_client) if settings.trae_enabled else None
             workbuddy = WorkBuddyUpstream(settings, workbuddy_client) if settings.workbuddy_enabled else None
             app.state.router = GatewayRouter(settings, ArkUpstream(settings, client), l1, trae, workbuddy)
+            recorder = Recorder(settings.monitor_db) if settings.monitor_db else None
+            app.state.router.recorder = recorder
+            writer = asyncio.create_task(recorder.run()) if recorder else None
             app.state.replays = ReplayWindow()
             try:
                 yield
             finally:
                 await app.state.replays.close()
+                if recorder and writer:
+                    await recorder.queue.put(None)
+                    await writer
                 await asyncio.gather(*(browser.close() for browser in browsers.values()))
 
     app = FastAPI(title="ModelGateway", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -164,6 +171,26 @@ def create_app(
         await router.probe_http(router.workbuddy)
         return router.status()
 
+    def monitor_store(request):
+        require_token(request, (settings.admin_token,))
+        if not settings.monitor_db:
+            raise GatewayError(503, "monitor_disabled", "Monitoring disabled")
+        return Store(settings.monitor_db)
+
+    @app.get("/admin/monitor/status")
+    def monitor_status(request: Request):
+        store = monitor_store(request)
+        return {"latest": store.get("latest"), "health": store.get("health"), "delivery": store.get("delivery"),
+                "heartbeat": store.get("heartbeat"), "today": store.stats(now().date().isoformat())}
+
+    @app.post("/admin/monitor/{action}", status_code=202)
+    def monitor_action(request: Request, action: str):
+        store = monitor_store(request)
+        if action not in {"check", "checkin", "test-notify"}:
+            raise GatewayError(404, "unknown_action", "Unknown monitor action")
+        store.enqueue(action)
+        return {"queued": action}
+
     @app.get("/v1/models")
     async def models(request: Request):
         require_token(request, settings.api_keys)
@@ -181,10 +208,25 @@ def create_app(
         except ClientDisconnect:
             raise GatewayError(400, "client_disconnected", "Request body was interrupted") from None
         async def complete():
-            images = await before_deadline(
-                asyncio.to_thread(prepare_images, chat), deadline - time.monotonic(), "request_timeout"
-            )
-            return await request.app.state.router.complete(chat, images, deadline)
+            router = request.app.state.router
+            try:
+                images = await before_deadline(
+                    asyncio.to_thread(prepare_images, chat), deadline - time.monotonic(), "request_timeout"
+                )
+                result = await router.complete(chat, images, deadline)
+            except (Exception, asyncio.CancelledError):
+                if router.recorder:
+                    router.recorder.emit("gateway", "failed")
+                raise
+            if router.recorder:
+                route = ""
+                if result.upstream == "l2_official":
+                    if result.reason.startswith("workbuddy_"):
+                        route = "fallback"
+                    elif images and result.reason == "none":
+                        route = "images"
+                router.recorder.emit("gateway", "ok", route)
+            return result
 
         reused = False
         if chat.model == "doubao-gateway" or (

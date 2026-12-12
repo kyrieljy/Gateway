@@ -105,3 +105,21 @@ Windows 本机可使用项目自己的 Python 运行固定版本 Trae2API-Hub v1
 ## Listingo 接入与部署
 
 见 [上线与回滚手册](deploy/README.md)。
+
+## WorkBuddy 飞书巡检
+
+独立单实例进程 `python -m app.monitor` 和网关共享一个 SQLite 文件。默认关闭，在本项目 .env 中按 .env.example 配置并重启网关。面板凭据 WORKBUDDY_PANEL_TOKEN 使用此环境的面板管理密钥，与业务密钥分开。多账号必须设置 WORKBUDDY_MONITOR_UID，按指定账号执行签到和成长任务。业务计数、模型探测仍按整个网关和通道统计。飞书自定义机器人使用 FEISHU_WEBHOOK_URL，开启签名校验时还需 FEISHU_WEBHOOK_SECRET。不要打印含密钥的 Compose 展开结果。
+
+Windows 本地需先启动本项目的 WorkBuddy2API 和网关，在项目根目录单独启动监控进程。容器环境使用下列组合，先确认网关的 WORKBUDDY_BASE_URL 指向 http://workbuddy2api:7863，面板时区为 Asia/Shanghai，积分流水开启，面板自身的签到和成长定时器关闭。对同一账号只运行一套调度。
+
+```sh
+docker compose -f docker-compose.yml -f deploy/workbuddy.compose.yml -f deploy/monitor.compose.yml config --quiet
+docker compose -f docker-compose.yml -f deploy/workbuddy.compose.yml -f deploy/monitor.compose.yml up -d --build --no-deps doubao-gateway workbuddy-monitor
+```
+
+以上启动命令假设 WorkBuddy 侧车已在同一 Compose 项目运行。监控进程无对外端口。SQLite 挂载在 monitor-data 卷，保留最近 90 个自然日的业务结果，不保存请求和回复正文。主机停机、网络中断或监控进程停止期间无法发出通知。禁用时停止监控服务，移除监控覆盖文件、关闭 WORKBUDDY_MONITOR_ENABLED 并重建网关。
+
+- 北京时间 07:30 起首次轮询签到，失败在下一轮补试一次。每 5 分钟核对账号和余额，08:00、14:00、20:00 真实探测并发卡。错过时段只补最近一次。业务繁忙时跳过推理。业务故障事件约每 3 秒读取一次，重复告警间隔 6 小时，恢复后通知。
+- 签到后及三次报告前扫描成长计划。自动领已达标的奖励，接取已核实的常规待办。指定模型和指定专家的单次真实对话任务按白名单执行，每项每日最多尝试一次，可能消耗额度。设置 WORKBUDDY_CHAT_TASKS_ENABLED=false 可保留接取、领奖和待办而停用对话。WORKBUDDY_TASKS_ENABLED=false 仅查询任务。协议、授权、捐赠、关注及未知任务保留人工操作，未解锁或已领奖任务不列入待办。支持范围以面板 v1.15.3 的任务列表和回执为准。
+- 当日入账取面板积分流水，任务奖励以实际回执为准，余额查询失败显示最后一次成功记录。账号在线表示账号资源查询成功，模型可用性另列。实际业务统计从启用记录时开始，按完成日计数，不含探测、任务对话、复用结果或鉴权失败。
+- 管理令牌访问 GET /admin/monitor/status 查看心跳、最近完整报告、最新检查、投递及业务计数。POST /admin/monitor/check、/admin/monitor/checkin、/admin/monitor/test-notify 分别排队巡检并推送、补签和测试通知。HTTP 202 表示已入队，实际执行需监控进程在线。

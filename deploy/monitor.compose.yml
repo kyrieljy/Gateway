@@ -1,0 +1,44 @@
+services:
+  doubao-gateway:
+    environment:
+      WORKBUDDY_MONITOR_ENABLED: "true"
+      MONITOR_DB: /var/lib/doubao/monitor/state.db
+      WORKBUDDY_PANEL_TOKEN: ""
+      FEISHU_WEBHOOK_URL: ""
+      FEISHU_WEBHOOK_SECRET: ""
+    volumes:
+      - monitor-data:/var/lib/doubao/monitor
+
+  workbuddy-monitor:
+    build:
+      context: .
+      target: gateway
+    command: ["python", "-m", "app.monitor"]
+    init: true
+    restart: unless-stopped
+    networks: [workbuddy]
+    environment:
+      WORKBUDDY_MONITOR_ENABLED: "true"
+      MONITOR_DB: /var/lib/doubao/monitor/state.db
+      MONITOR_GATEWAY_URL: http://doubao-gateway:8787
+      GATEWAY_ADMIN_TOKEN: ${GATEWAY_ADMIN_TOKEN:?required}
+      WORKBUDDY_BASE_URL: http://workbuddy2api:7863
+      WORKBUDDY_PANEL_TOKEN: ${WORKBUDDY_PANEL_TOKEN:?required}
+      WORKBUDDY_MONITOR_UID: ${WORKBUDDY_MONITOR_UID:-}
+      WORKBUDDY_CHECKIN_ENABLED: ${WORKBUDDY_CHECKIN_ENABLED:-true}
+      WORKBUDDY_TASKS_ENABLED: ${WORKBUDDY_TASKS_ENABLED:-true}
+      WORKBUDDY_CHAT_TASKS_ENABLED: ${WORKBUDDY_CHAT_TASKS_ENABLED:-true}
+      MONITOR_REPORT_TIMES: ${MONITOR_REPORT_TIMES:-08:00,14:00,20:00}
+      MONITOR_INTERVAL_SECONDS: ${MONITOR_INTERVAL_SECONDS:-300}
+      MONITOR_FAILURE_THRESHOLD: ${MONITOR_FAILURE_THRESHOLD:-3}
+      MONITOR_MIN_CALLS: ${MONITOR_MIN_CALLS:-10}
+      MONITOR_MIN_SUCCESS_PERCENT: ${MONITOR_MIN_SUCCESS_PERCENT:-90}
+      WORKBUDDY_CREDIT_WARNING: ${WORKBUDDY_CREDIT_WARNING:-500}
+      WORKBUDDY_CREDIT_CRITICAL: ${WORKBUDDY_CREDIT_CRITICAL:-100}
+      FEISHU_WEBHOOK_URL: ${FEISHU_WEBHOOK_URL:?required}
+      FEISHU_WEBHOOK_SECRET: ${FEISHU_WEBHOOK_SECRET:-}
+    volumes:
+      - monitor-data:/var/lib/doubao/monitor
+
+volumes:
+  monitor-data:

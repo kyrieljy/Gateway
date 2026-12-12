@@ -157,6 +157,7 @@ class GatewayRouter:
             CircuitBreaker(settings.workbuddy_cooldown, threshold=settings.workbuddy_failure_threshold),
         )
         self.repairs: Counter[str] = Counter()
+        self.recorder = None
 
     def _http_status(self, lane: HttpSlots) -> dict:
         return {
@@ -378,8 +379,12 @@ class GatewayRouter:
                 lane.last_error = None
             reply = self._validate(raw, request, f"l1_{name}")
             self.outcomes[f"{name}_success"] += 1
+            if lane is self.workbuddy and self.recorder:
+                self.recorder.emit("wb", "ok")
             return Result(reply, f"l1_{name}")
         except GatewayError as error:
+            if lane is self.workbuddy and self.recorder:
+                self.recorder.emit("wb", error.code)
             error.dispatched = True
             self.outcomes[f"{name}_failure"] += 1
             if isinstance(error, InvalidJSON):

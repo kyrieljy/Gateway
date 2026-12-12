@@ -12,7 +12,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system gateway \
     && useradd --system --gid gateway --create-home gateway \
-    && install -d -o gateway -g gateway /var/lib/doubao/profile
+    && install -d -o gateway -g gateway /var/lib/doubao/profile /var/lib/doubao/monitor
 COPY app ./app
 COPY scripts ./scripts
 USER gateway

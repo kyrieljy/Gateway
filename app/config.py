@@ -92,6 +92,7 @@ class Settings:
     workbuddy_failure_threshold: int = 3
     workbuddy_cooldown: float = 120
     routing_policy: str = "split_by_modality"
+    monitor_db: str = ""
 
     def __post_init__(self) -> None:
         if not self.api_keys or not all(self.api_keys) or not self.admin_token:
@@ -190,4 +191,6 @@ class Settings:
             workbuddy_failure_threshold=int(env.get("WORKBUDDY_CB_FAILURE_THRESHOLD", "3")),
             workbuddy_cooldown=float(env.get("WORKBUDDY_CB_COOLDOWN_SECONDS", "120")),
             routing_policy=env.get("ROUTING_POLICY", "split_by_modality"),
+            monitor_db=env.get("MONITOR_DB", "data/monitor/state.db")
+            if env.get("WORKBUDDY_MONITOR_ENABLED", "").lower() in {"1", "true"} else "",
         )
