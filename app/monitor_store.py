@@ -86,8 +86,8 @@ class Store:
                 result[channel][1] += count
                 if outcome == "ok":
                     result[channel][0] += count
-                if route in ("fallback", "images"):
-                    result[route] += count
+                if route in ("fallback", "images", "shengsuanyun"):
+                    result[route] = result.get(route, 0) + count
         return result
 
 

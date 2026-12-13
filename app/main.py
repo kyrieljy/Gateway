@@ -16,7 +16,7 @@ from starlette.requests import ClientDisconnect
 
 from .config import Settings
 from .errors import GatewayError
-from .failover import Failover, REASONS, authorized
+from .failover import Failover, L3_REASONS, REASONS, authorized
 from .media import MAX_BODY_BYTES
 from .monitor_store import Recorder, Store, now, read_quota
 from .replay import ReplayWindow
@@ -25,7 +25,7 @@ from .schemas import MODELS, RESILIENT, ChatRequest
 from .upstreams.base import WebUpstream
 from .upstreams.l1_trae_http import TraeUpstream
 from .upstreams.l1_workbuddy_http import WorkBuddyUpstream
-from .upstreams.l2_official import ArkUpstream
+from .upstreams.l2_official import ArkUpstream, ShengsuanyunUpstream
 
 logger = logging.getLogger("uvicorn.error")
 request_id = ContextVar("gateway_request_id", default="")
@@ -88,6 +88,7 @@ def create_app(
     transport: httpx.AsyncBaseTransport | None = None,
     trae_transport: httpx.AsyncBaseTransport | None = None,
     workbuddy_transport: httpx.AsyncBaseTransport | None = None,
+    ssy_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     browsers = {}
@@ -115,6 +116,12 @@ def create_app(
             follow_redirects=False,
         ) as client, httpx.AsyncClient(
             event_hooks={"request": [forward_id]},
+            transport=ssy_transport,
+            timeout=settings.ssy_timeout,
+            follow_redirects=False,
+            trust_env=False,
+        ) as ssy_client, httpx.AsyncClient(
+            event_hooks={"request": [forward_id]},
             transport=trae_transport,
             timeout=settings.trae_timeout,
             follow_redirects=False,
@@ -131,9 +138,11 @@ def create_app(
             dedicated = WorkBuddyUpstream(settings, workbuddy_client, key=settings.listingo_workbuddy_key) \
                 if settings.listingo_workbuddy_key else None
             app.state.router = GatewayRouter(settings, ArkUpstream(settings, client), l1, trae, workbuddy, dedicated)
-            app.state.failover = Failover(app.state.router)
+            app.state.failover = Failover(app.state.router, ShengsuanyunUpstream(settings, ssy_client))
             if settings.ark_enabled:
                 await asyncio.to_thread(app.state.failover.budget.initialize)
+            if settings.ssy_enabled:
+                await asyncio.to_thread(app.state.failover.ssy_budget.initialize)
             recorder = Recorder(settings.monitor_db) if settings.monitor_db else None
             app.state.router.recorder = recorder
             writer = asyncio.create_task(recorder.run()) if recorder else None
@@ -190,7 +199,7 @@ def create_app(
     async def capacity(request: Request):
         require_token(request, (settings.admin_token,))
         result = request.app.state.router.capacity()
-        result["channels"]["listingo_ark"] = await request.app.state.failover.capacity()
+        await request.app.state.failover.capacity(result["channels"])
         quota = None
         if settings.monitor_db:
             quota = await asyncio.to_thread(read_quota, settings.monitor_db, settings.listingo_workbuddy_key)
@@ -293,14 +302,17 @@ def create_app(
             try:
                 with router.metrics.attempt("gateway"):
                     if dedicated:
-                        if resilient:
-                            result = await request.app.state.failover.complete(
-                                chat, deadline, token, key, request.state.request_id)
-                        else:
-                            result = await router.complete_listingo(chat, deadline)
+                        failover = request.app.state.failover
+                        with failover.slot(resilient):
+                            if resilient:
+                                result = await failover.complete(chat, deadline, token, key, request.state.request_id)
+                            else:
+                                result = await router.complete_listingo(chat, deadline)
                         if not ((result.upstream == "l1_workbuddy" and result.reason == "none") or
-                                (resilient and result.upstream == "l2_official" and result.reason in REASONS)):
-                            if result.upstream == "l2_official":
+                                (resilient and result.upstream == "l2_official" and result.reason in REASONS) or
+                                (resilient and settings.ssy_enabled and result.upstream == "l3_shengsuanyun"
+                                 and result.reason in L3_REASONS)):
+                            if result.upstream in {"l2_official", "l3_shengsuanyun"}:
                                 router.metrics.count("listingo", "paid_fallbacks")
                             router.notify_listingo("unexpected_route")
                             raise GatewayError(503, "route_blocked", "Unexpected upstream")
@@ -313,7 +325,9 @@ def create_app(
                 raise
             if router.recorder:
                 route = ""
-                if result.upstream == "l2_official":
+                if result.upstream == "l3_shengsuanyun":
+                    route = "shengsuanyun"
+                elif result.upstream == "l2_official":
                     if result.reason.startswith("workbuddy_"):
                         route = "fallback"
                     elif images and result.reason == "none":

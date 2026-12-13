@@ -8,6 +8,8 @@ from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
+SSY_MINI = "bytedance/doubao-seed-2-0-mini"
+
 
 @dataclass(frozen=True)
 class ProfileConfig:
@@ -106,6 +108,18 @@ class Settings:
     ark_input_bound: int = 0
     ark_output_bound: int = 0
     ark_cooldown: int = 60
+    ssy_enabled: bool = False
+    ssy_url: str = "https://router.shengsuanyun.com/api/v1/chat/completions"
+    ssy_key: str = field(default="", repr=False)
+    ssy_model: str = SSY_MINI
+    ssy_concurrency: int = 12
+    ssy_timeout: float = 55
+    ssy_daily_cny: str = "10"
+    ssy_price_model: str = ""
+    ssy_input_per_million: str = ""
+    ssy_output_per_million: str = ""
+    ssy_input_bound: int = 0
+    ssy_output_bound: int = 0
 
     def __post_init__(self) -> None:
         if not self.api_keys or not all(self.api_keys) or not self.admin_token:
@@ -122,6 +136,17 @@ class Settings:
             raise ValueError("Listingo requires distinct client and Sidecar credentials")
         if self.listingo_concurrency < 1:
             raise ValueError("Listingo concurrency must be positive")
+        if not 1 <= self.ssy_concurrency <= 12:
+            raise ValueError("Invalid Shengsuanyun concurrency")
+        if self.ssy_key and (self.ssy_key.strip() != self.ssy_key or self.ssy_key in (
+                *dedicated, *self.api_keys, self.admin_token, self.workbuddy_key, self.trae_key, self.l2_key)):
+            raise ValueError("Use a distinct Shengsuanyun API key")
+        endpoint = urlsplit(self.ssy_url)
+        if (endpoint.scheme != "https" or endpoint.hostname != "router.shengsuanyun.com"
+                or endpoint.username is not None or endpoint.port not in (None, 443)
+                or endpoint.query or endpoint.fragment
+                or not re.fullmatch(r"/api/(?:projects/[a-zA-Z0-9_-]+/)?v1/chat/completions", endpoint.path)):
+            raise ValueError("Invalid Shengsuanyun completion URL")
         if (self.ark_concurrency < 1 or self.ark_cooldown < 1
                 or any(not re.fullmatch("[0-9a-f]{64}", item) for item in self.ark_clients)):
             raise ValueError("Invalid Listingo failover settings")
@@ -152,11 +177,15 @@ class Settings:
             raise ValueError("WorkBuddy concurrency and failure threshold must be positive")
         if self.routing_policy not in {"split_by_modality", "workbuddy_first", "trae_first", "web_first"}:
             raise ValueError("Invalid ROUTING_POLICY")
-        for seconds in (self.total_timeout, self.l1_timeout, self.l2_timeout, self.cooldown,
+        for seconds in (self.total_timeout, self.l1_timeout, self.l2_timeout, self.ssy_timeout, self.cooldown,
                         self.trae_timeout, self.trae_cooldown, self.workbuddy_timeout,
                         self.workbuddy_first_content_timeout, self.workbuddy_cooldown):
             if not math.isfinite(seconds) or seconds <= 0:
                 raise ValueError("Timeouts and cooldown must be finite and positive")
+
+    @property
+    def resilient_enabled(self) -> bool:
+        return self.ark_enabled or self.ssy_enabled
 
     @property
     def l2_configured(self) -> bool:
@@ -174,7 +203,13 @@ class Settings:
     def from_env(cls) -> "Settings":
         load_dotenv()
         env = os.environ
+
+        def ssy(name, default=""):
+            return env.get("LISTINGO_SHENGSUANYUN_" + name, default).strip()
+
         panel_key = env.get("WORKBUDDY_PANEL_TOKEN", "").strip()
+        if panel_key and panel_key == ssy("API_KEY"):
+            raise ValueError("Never use the panel token for Shengsuanyun")
         if panel_key and panel_key == env.get("LISTINGO_WORKBUDDY_API_KEY", "").strip():
             raise ValueError("Use a dedicated WorkBuddy client key, never the panel token")
         profile_file = env.get("L1_PROFILES_FILE", "").strip()
@@ -194,6 +229,18 @@ class Settings:
             ark_input_bound=int(env.get("LISTINGO_ARK_MAX_INPUT_TOKENS", "0")),
             ark_output_bound=int(env.get("LISTINGO_ARK_MAX_OUTPUT_TOKENS", "0")),
             ark_cooldown=int(env.get("LISTINGO_ARK_CB_COOLDOWN_SECONDS", "60")),
+            ssy_enabled=ssy("FAILOVER_ENABLED").lower() in {"1", "true"},
+            ssy_key=ssy("API_KEY"),
+            ssy_url=ssy("BASE_URL", cls.ssy_url),
+            ssy_model=ssy("MODEL", SSY_MINI),
+            ssy_timeout=float(ssy("TIMEOUT_SECONDS", "55")),
+            ssy_concurrency=int(ssy("MAX_CONCURRENCY", "12")),
+            ssy_daily_cny=ssy("DAILY_CNY", "10"),
+            ssy_price_model=ssy("PRICE_MODEL"),
+            ssy_input_per_million=ssy("INPUT_CNY_PER_MILLION"),
+            ssy_output_per_million=ssy("OUTPUT_CNY_PER_MILLION"),
+            ssy_input_bound=int(ssy("MAX_INPUT_TOKENS", "0")),
+            ssy_output_bound=int(ssy("MAX_OUTPUT_TOKENS", "0")),
             l2_url=env.get("L2_BASE_URL", cls.l2_url).strip(),
             l2_key=env.get("L2_API_KEY", "").strip(),
             l2_model=env.get("L2_MODEL", "").strip(),

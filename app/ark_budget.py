@@ -6,6 +6,7 @@ from threading import Lock
 from pathlib import Path
 from uuid import uuid4
 
+from .config import SSY_MINI
 from .errors import GatewayError
 from .monitor_store import now
 
@@ -28,19 +29,25 @@ def amount(value):
     return int(whole) * 1000 + int(fraction.ljust(3, "0"))
 
 
-class ArkBudget:
-    def __init__(self, settings):
+class LedgerError(GatewayError):
+    """An accounting failure must never be mistaken for a disabled provider."""
+
+
+class PaidBudget:
+    """The provider and SQL identifiers come exclusively from these two classes."""
+
+    def __init__(self, path, daily, input_rate, output_rate, inputs, outputs, price_model, model):
         self.lock = Lock()
-        self.path = settings.monitor_db
-        self.daily = amount(settings.ark_daily_cny) * 1_000_000
-        self.input_rate = amount(settings.ark_input_per_million)
-        self.output_rate = amount(settings.ark_output_per_million)
-        self.inputs = settings.ark_input_bound
-        self.outputs = settings.ark_output_bound
-        self.mini = settings.l2_model == SEED_MINI
+        self.path = path
+        self.daily = amount(daily) * 1_000_000
+        self.input_rate = amount(input_rate)
+        self.output_rate = amount(output_rate)
+        self.inputs = inputs
+        self.outputs = outputs
+        self.mini = model == SEED_MINI
         self.configured = bool(self.path and self.daily and self.input_rate and self.output_rate
-                               and settings.ark_price_model == settings.l2_model
-                               and 0 < self.inputs <= 100_000_000 and 0 < self.outputs <= 100_000_000)
+                               and price_model == model and model
+                               and 0 < inputs <= 100_000_000 and 0 < outputs <= 100_000_000)
         if self.mini and (self.input_rate != 800 or self.output_rate != 8000
                           or self.inputs < 224 * 1024 or self.outputs > 128 * 1024):
             self.configured = False
@@ -58,20 +65,21 @@ class ArkBudget:
             return
         try:
             with self.connect() as db:
-                db.executescript("""
-                    CREATE TABLE IF NOT EXISTS listingo_ark(
+                extra = ", wb_reason TEXT NOT NULL" if self.provider == "shengsuanyun" else ""
+                db.executescript(f"""
+                    CREATE TABLE IF NOT EXISTS listingo_{self.provider}(
                         id TEXT PRIMARY KEY, day TEXT NOT NULL, started REAL NOT NULL,
-                        trace TEXT NOT NULL, reason TEXT NOT NULL, held INTEGER NOT NULL, spent INTEGER);
-                    CREATE INDEX IF NOT EXISTS ark_day ON listingo_ark(day);
-                    CREATE INDEX IF NOT EXISTS ark_pending ON listingo_ark(spent) WHERE spent IS NULL;
+                        trace TEXT NOT NULL, reason TEXT NOT NULL, held INTEGER NOT NULL, spent INTEGER{extra});
+                    CREATE INDEX IF NOT EXISTS {self.provider}_day ON listingo_{self.provider}(day);
+                    CREATE INDEX IF NOT EXISTS {self.provider}_pending ON listingo_{self.provider}(spent) WHERE spent IS NULL;
                 """)
         except (OSError, sqlite3.Error):
             self.failed = True
 
     def totals(self, db, day):
         # Carry all outstanding reservations across midnight until reconciled.
-        held = db.execute("SELECT coalesce(sum(held),0) FROM listingo_ark WHERE spent IS NULL").fetchone()[0]
-        spent = db.execute("SELECT coalesce(sum(spent),0) FROM listingo_ark WHERE day=?", (day,)).fetchone()[0]
+        held = db.execute(f"SELECT coalesce(sum(held),0) FROM listingo_{self.provider} WHERE spent IS NULL").fetchone()[0]
+        spent = db.execute(f"SELECT coalesce(sum(spent),0) FROM listingo_{self.provider} WHERE day=?", (day,)).fetchone()[0]
         return held, spent
 
     def status(self):
@@ -88,9 +96,9 @@ class ArkBudget:
         except (sqlite3.Error, OSError):
             return base
 
-    def reserve(self, trace, reason, outputs):
+    def reserve(self, trace, reason, outputs, *, wb_reason=None):
         if not self.configured or self.failed:
-            raise GatewayError(503, "ark_disabled", "No verified price or budget store")
+            raise LedgerError(503, f"{self.provider}_disabled", "No verified price or budget store")
         if not 0 < outputs <= self.outputs:
             raise GatewayError(400, "invalid_request", "Requested output exceeds failover limit")
         maximum = self.inputs * self.input_rate + outputs * self.output_rate
@@ -102,19 +110,28 @@ class ArkBudget:
                 day = dt.date().isoformat()
                 held, spent = self.totals(db, day)
                 if held + spent + maximum > self.daily:
-                    raise GatewayError(429, "ark_budget_exhausted", "Insufficient daily failover budget")
-                db.execute("INSERT INTO listingo_ark VALUES(?,?,?,?,?,?,NULL)",
-                           (ticket, day, dt.timestamp(), trace, reason, maximum))
+                    raise GatewayError(429, f"{self.provider}_budget_exhausted", "Insufficient daily failover budget")
+                values = (ticket, day, dt.timestamp(), trace, reason, maximum)
+                if self.provider == "shengsuanyun":
+                    db.execute("INSERT INTO listingo_shengsuanyun VALUES(?,?,?,?,?,?,NULL,?)",
+                               (*values, wb_reason))
+                else:
+                    db.execute("INSERT INTO listingo_ark VALUES(?,?,?,?,?,?,NULL)", values)
                 return ticket, held + spent + maximum
         except (sqlite3.Error, OSError):
-            raise GatewayError(503, "ark_disabled", "Failover ledger unavailable") from None
+            raise LedgerError(503, f"{self.provider}_disabled", "Failover ledger unavailable") from None
 
     def release_unsent(self, ticket):
         try:
             with self.connect() as db, db:
-                db.execute("UPDATE listingo_ark SET spent=0 WHERE id=? AND spent IS NULL", (ticket,))
+                changed = db.execute(f"UPDATE listingo_{self.provider} SET spent=0 WHERE id=? AND spent IS NULL", (ticket,))
+                if changed.rowcount != 1:
+                    self.failed = True
+                    return False
+                return True
         except (sqlite3.Error, OSError):
             self.failed = True
+            return False
 
     def settle(self, ticket, usage, outputs):
         if not usage or not all(type(usage.get(k)) is int and usage[k] >= 0
@@ -129,9 +146,28 @@ class ArkBudget:
         cost = mini_cost(inp, out) if self.mini else inp * self.input_rate + out * self.output_rate
         try:
             with self.connect() as db, db:
-                changed = db.execute("UPDATE listingo_ark SET spent=? WHERE id=? AND spent IS NULL AND held>=?",
+                changed = db.execute(f"UPDATE listingo_{self.provider} SET spent=? WHERE id=? AND spent IS NULL AND held>=?",
                                      (cost, ticket, cost))
                 return changed.rowcount == 1
         except (sqlite3.Error, OSError):
             self.failed = True
             return False
+
+
+class ArkBudget(PaidBudget):
+    provider = "ark"
+
+    def __init__(self, s):
+        super().__init__(s.monitor_db, s.ark_daily_cny, s.ark_input_per_million, s.ark_output_per_million,
+                         s.ark_input_bound, s.ark_output_bound, s.ark_price_model, s.l2_model)
+
+
+class ShengsuanyunBudget(PaidBudget):
+    provider = "shengsuanyun"
+
+    def __init__(self, s):
+        super().__init__(s.monitor_db, s.ssy_daily_cny, s.ssy_input_per_million, s.ssy_output_per_million,
+                         s.ssy_input_bound, s.ssy_output_bound, s.ssy_price_model, s.ssy_model)
+        # Use explicitly approved ceiling rates, never Ark's tier thresholds.
+        self.configured = (self.configured and s.ssy_model == SSY_MINI and self.inputs >= 262144
+                           and self.outputs <= 128000 and self.input_rate >= 200 and self.output_rate >= 2000)

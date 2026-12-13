@@ -167,8 +167,8 @@ class GatewayRouter:
             "workbuddy", listingo if settings.workbuddy_enabled and settings.listingo_workbuddy_key
             and settings.listingo_api_keys else None,
             settings.listingo_concurrency, settings.workbuddy_timeout, settings.workbuddy_supports_vision,
-            CircuitBreaker(settings.ark_cooldown if settings.ark_enabled else settings.workbuddy_cooldown,
-                           threshold=max(3, settings.workbuddy_failure_threshold) if settings.ark_enabled
+            CircuitBreaker(settings.ark_cooldown if settings.resilient_enabled else settings.workbuddy_cooldown,
+                           threshold=max(3, settings.workbuddy_failure_threshold) if settings.resilient_enabled
                            else settings.workbuddy_failure_threshold),
         )
         self.model_blocks = {}
@@ -450,7 +450,8 @@ class GatewayRouter:
             raise
         if reply.repair_kind:
             self.repairs[channel] += 1
-            self.metrics.count(channel.removeprefix("l1_").removeprefix("l2_"), "json_repairs")
+            label = "listingo_shengsuanyun" if channel == "l3_shengsuanyun" else channel.removeprefix("l1_").removeprefix("l2_")
+            self.metrics.count(label, "json_repairs")
         return reply
 
     async def _http(self, lane: HttpSlots, request: ChatRequest, images: tuple[PreparedImage, ...] | None,
@@ -554,7 +555,7 @@ class GatewayRouter:
                 if dedicated and error.code == "workbuddy_auth_error":
                     lane.circuit.require_login()
                     lane.epoch += 1
-                elif (dedicated and (not self.settings.ark_enabled or isinstance(error, CredentialRejected))
+                elif (dedicated and (not self.settings.resilient_enabled or isinstance(error, CredentialRejected))
                       and error.code in {"workbuddy_quota_exhausted", "workbuddy_no_available_account"}):
                     lane.circuit.failure(force_open=True)
                     if error.retry_after:

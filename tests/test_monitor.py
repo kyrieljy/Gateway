@@ -48,6 +48,10 @@ def worker(tmp_path, monkeypatch):
             assert json.loads(req.content) == {"task_codes": ["Library_read"]}
             panel["tasks"][0]["accept_status"] = "accepted"
         result = {
+            "/admin/capacity": {"channels": {"listingo_shengsuanyun": {
+                "health": "healthy", "last_hour": {"executions": 7},
+                "budget": {"known": True, "spent_cny": 1.234, "reserved_cny": 0, "remaining_cny": 8.766},
+            }}},
             "/status": {"workbuddy": {"state": "closed"}}, "/admin/workbuddy/probe": {},
             "/panel/api/overview": {"accounts": panel["accounts"]},
             "/panel/api/accounts/local/tasks": {"tasks": panel["tasks"]},
@@ -63,6 +67,17 @@ def worker(tmp_path, monkeypatch):
 
     with httpx.Client(transport=httpx.MockTransport(serve)) as client:
         yield Monitor(Store(tmp_path / "monitor.db"), client, ENV), panel, cards, calls
+
+
+def test_ssy_report(worker):
+    m, _, cards, calls = worker
+    m.env = dict(m.env, LISTINGO_SHENGSUANYUN_FAILOVER_ENABLED="true")
+    m.store.record("gateway", "ok", "shengsuanyun", DT.date().isoformat())
+    m.tick(DT)
+    content = json.dumps(cards, ensure_ascii=False)
+    assert "/admin/capacity" in calls
+    assert "胜算云兜底 1 次" in content and "方舟兜底 0 次" in content
+    assert "近一小时执行 7 次" in content and "¥1.2340" in content
 
 
 def test_tasks_and_schedule(worker):

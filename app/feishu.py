@@ -53,10 +53,13 @@ def report(snapshot):
     sections = [
         f"账号　{s['account']}\n签到　{s['checkin']}\n余额　{s['balance']}\n今日入账　{s['income']}",
         f"今日业务 · 北京时间\nWorkBuddy　{ratio(stats['wb'])}\n网关整体　{ratio(stats['gateway'])}"
-        f"\n方舟异常兜底 {stats['fallback']} 次 · 常规图片 {stats['images']} 次",
+        f"\n方舟兜底 {stats['fallback']} 次 · 胜算云兜底 {stats.get('shengsuanyun', 0)} 次"
+        f"\n常规图片 {stats['images']} 次",
         f"网关　{s['gateway']}\n模型推理　{s['probe']}\n熔断　{s['circuit']}",
         s["tasks"],
     ]
+    if s.get("ssy_summary"):
+        sections.append(s["ssy_summary"])
     accounts = s.get("accounts", [])
     if len(accounts) > 1:
         # Send one summary per reporting slot. The management API keeps the full lists.

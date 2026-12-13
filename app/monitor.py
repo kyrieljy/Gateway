@@ -402,6 +402,23 @@ class Monitor:
         limited = self.store.get("listingo_limited", 0)
         for i, outcome, channel in rows:
             if channel == "listingo":
+                if outcome.startswith("shengsuanyun_"):
+                    stamp = time.time()
+                    if outcome == "shengsuanyun_started":
+                        self.alert("listingo_ssy", "Listingo 普通任务已切换胜算云", stamp)
+                    elif outcome == "shengsuanyun_budget_warning":
+                        self.alert("listingo_ssy_budget", "Listingo 胜算云预算使用及预占达到 80%", stamp)
+                    elif outcome == "shengsuanyun_budget_exhausted":
+                        self.alert("listingo_ssy_budget", "Listingo 胜算云预算不足", stamp)
+                    elif outcome == "shengsuanyun_unsettled":
+                        self.alert("listingo_ssy_billing", "Listingo 胜算云账单待核对", stamp)
+                    elif outcome in ("shengsuanyun_failed", "shengsuanyun_disabled"):
+                        self.alert("listingo_ssy_health", "Listingo 胜算云不可用，请检查配置及账单", stamp)
+                    elif outcome == "shengsuanyun_ok":
+                        self.alert("listingo_ssy_health", None, stamp)
+                    elif outcome == "shengsuanyun_budget_ok":
+                        self.alert("listingo_ssy_budget", None, stamp)
+                    continue
                 if outcome.startswith("ark_"):
                     if outcome == "ark_started":
                         self.alert("listingo_ark", "Listingo 普通任务已切换方舟", time.time())
@@ -410,6 +427,12 @@ class Monitor:
                                    else "Listingo 方舟预算使用及预占达到 80%", time.time())
                     elif outcome in ("ark_disabled", "ark_unavailable", "ark_unsettled"):
                         self.alert("listingo_billing", "Listingo 方舟不可用或存在待核对账单", time.time())
+                    elif outcome in ("ark_auth_error", "ark_connect_timeout", "ark_circuit_open"):
+                        self.alert("listingo_ark_health", "Listingo 方舟鉴权失败" if outcome == "ark_auth_error"
+                                   else "Listingo 方舟建连超时或熔断", time.time())
+                    elif outcome == "ark_ok":
+                        self.alert("listingo_ark_health", None, time.time())
+                        self.alert("listingo_ssy", None, time.time())
                     continue
                 limited = limited + 1 if outcome == "workbuddy_rate_limited" else 0
                 if outcome in ("unexpected_route", "paid_route_blocked"):
@@ -417,6 +440,7 @@ class Monitor:
                 elif outcome == "ok":
                     self.alert("listingo", None, time.time())
                     self.alert("listingo_ark", None, time.time())
+                    self.alert("listingo_ssy", None, time.time())
                 elif outcome in ERRORS and (outcome != "workbuddy_rate_limited" or
                                             limited >= int(self.env.get("MONITOR_FAILURE_THRESHOLD", 3))):
                     self.alert("listingo", "Listingo " + ERRORS[outcome], time.time())
@@ -459,6 +483,18 @@ class Monitor:
             if previous.get("balance", "").endswith("积分"):
                 s["balance"] = f"未知，上次 {previous['balance']}（{previous['time']}）"
         self.listingo_quota(dt)
+        if full and self.env.get("LISTINGO_SHENGSUANYUN_FAILOVER_ENABLED", "").lower() in {"1", "true"}:
+            try:
+                info = self.api("/admin/capacity", gateway=True)["channels"]["listingo_shengsuanyun"]
+                budget = info["budget"]
+                state = {"disabled": "未启用", "unknown": "暂无调用", "healthy": "正常",
+                         "degraded": "最近调用失败"}.get(info["health"], "未知")
+                s["ssy_summary"] = f"胜算云　{state} · 近一小时执行 {info['last_hour']['executions']} 次"
+                if budget["known"]:
+                    s["ssy_summary"] += (f"\n今日估算 ¥{budget['spent_cny']:.4f} · 预占 ¥{budget['reserved_cny']:.4f}"
+                                         f" · 剩余 ¥{budget['remaining_cny']:.4f}")
+            except FAILURES:
+                s["ssy_summary"] = "胜算云　统计暂不可用"
         if full and "gateway" not in issues:
             start = time.monotonic()
             try:
@@ -544,7 +580,8 @@ def main():
         snapshot = None
         while True:
             try:
-                if env.get("LISTINGO_ARK_FAILOVER_ENABLED", "").lower() in {"1", "true"}:
+                if any(env.get(name, "").lower() in {"1", "true"} for name in
+                       ("LISTINGO_ARK_FAILOVER_ENABLED", "LISTINGO_SHENGSUANYUN_FAILOVER_ENABLED")):
                     if snapshot is None or snapshot.done():
                         if snapshot and snapshot.exception():
                             logging.warning("Pool evidence unavailable: %s", type(snapshot.exception()).__name__)
