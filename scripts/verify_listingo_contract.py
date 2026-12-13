@@ -437,7 +437,8 @@ async def live_pilot(
                        "seconds": round(monotonic() - started, 3),
                        "request_id": reply.headers.get("X-Request-ID"),
                        "upstream": reply.headers.get("X-Gateway-Upstream"),
-                       "repair": reply.headers.get("X-Gateway-JSON-Repair"),
+                       "repair": None if reply.headers.get("X-Gateway-JSON-Repair") == "none"
+                       else reply.headers.get("X-Gateway-JSON-Repair"),
                        "native_json_pass": False, "json_pass": False, "business_pass": False,
                        "cross_talk": False}
                 if not reply.is_success:

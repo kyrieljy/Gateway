@@ -45,3 +45,8 @@ class ChatRequest(BaseModel):
     @property
     def expects_json(self) -> bool:
         return self.response_format is not None and self.response_format.type == "json_object"
+
+    @property
+    def has_images(self) -> bool:
+        return any(isinstance(part, ImagePart) for message in self.messages
+                   if isinstance(message.content, list) for part in message.content)

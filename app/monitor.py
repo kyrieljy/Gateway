@@ -12,7 +12,7 @@ import httpx
 from dotenv import load_dotenv
 
 from .feishu import card, clean, report, send, task_text
-from .monitor_store import Store, now
+from .monitor_store import Store, now, quota_key
 
 # Only tasks with a real, single chat. Never run the panel's bulk action.
 CHAT_TASKS = {
@@ -24,6 +24,11 @@ MANUAL_SIGNUPS = {
     "playbook_prompt", "expert_5", "Expert_team_use_3", "Hp_Appearance", "skill_1",
 }
 ERRORS = {
+    "unexpected_route": "检测到意外上游，立即停用并核查付费线路",
+    "paid_route_blocked": "已拦截可能付费的路由请求",
+    "workbuddy_circuit_open": "通道熔断",
+    "workbuddy_disabled": "专用通道未配置",
+    "workbuddy_no_available_account": "没有可用授权账号",
     "workbuddy_quota_exhausted": "客户端密钥额度耗尽",
     "workbuddy_auth_error": "密钥鉴权或模型权限异常",
     "workbuddy_rate_limited": "请求限流",
@@ -115,21 +120,44 @@ class Monitor:
             return [t for t in rows if not t.get("claimed") and not t.get("locked")
                     and t.get("accept_status") != "claimed"]
 
+        def execute(task, action):
+            code = task["task_code"]
+            try:
+                result = self.api(path + "/tasks/" + action, {"task_code": code}, timeout=90)
+            except FAILURES:
+                return False
+            if result.get("skipped"):
+                return True
+            if not result.get("ok") or not (action == "claim" or result.get("claimed") or result.get("already_claimed")):
+                return False
+            accounted.add(code)
+            credit = result.get("credit")
+            if type(credit) is int and credit > 0 and not result.get("already_claimed"):
+                state["claimed"][code] = f"{clean(task.get('title')) or clean(code)} +{credit} 积分"
+            else:
+                state.setdefault("settled", []).append(code)
+            save()
+            return True
+
         rows = listing()
-        changed = False
-        failed = 0
+        accounted = set(state["claimed"]) | set(state.get("settled", []))
+        failed = set()
         if enabled(self.env, "WORKBUDDY_TASKS_ENABLED"):
             signups = [t["task_code"] for t in rows if t["task_code"] in MANUAL_SIGNUPS
+                       and t["task_code"] not in accounted and t["task_code"] not in state.get("accepted", [])
                        and not t.get("claimable") and t.get("accept_status") == "not_accepted"]
             if signups:
                 try:
                     self.api(path + "/tasks/accept", {"task_codes": signups})
-                    changed = True
+                    state.setdefault("accepted", []).extend(signups)
+                    save()
+                    rows = listing()  # Acceptance can make a reward immediately claimable.
                 except FAILURES:
-                    failed += len(signups)
+                    failed.update(signups)
+            attempted = set()
             for t in rows:
                 code = t["task_code"]
-                if code in state["claimed"]:
+                if code in accounted or code in attempted:
                     continue
                 if t.get("claimable"):
                     action = "claim"
@@ -141,51 +169,41 @@ class Monitor:
                     save()  # A timeout must not trigger a second paid chat.
                 else:
                     continue
-                changed = True
-                try:
-                    result = self.api(path + "/tasks/" + action, {"task_code": code}, timeout=90)
-                    if result.get("already_claimed") or result.get("skipped"):
-                        continue
-                    if result.get("ok") and (action == "claim" or result.get("claimed")):
-                        credit = result.get("credit")
-                        if isinstance(credit, int) and credit > 0:
-                            state["claimed"][code] = f"{clean(t.get('title')) or clean(code)} +{credit} 积分"
-                            save()
-                    else:
-                        failed += 1
-                except FAILURES:
-                    failed += 1
-        if changed:
-            rows = listing()
-        snapshot["todo"] = [task_text(t) for t in rows if t["task_code"] not in state["claimed"]]
+                attempted.add(code)
+                if not execute(t, action):
+                    failed.add(code)
+            if attempted:
+                rows = listing()
+                # One conversation can also unlock a separate reward. Never repeat the conversation.
+                for t in rows:
+                    code = t["task_code"]
+                    if t.get("claimable") and code not in accounted and code not in attempted:
+                        attempted.add(code)
+                        if not execute(t, "claim"):
+                            failed.add(code)
+        snapshot["todo"] = [task_text(t) for t in rows if t["task_code"] not in accounted]
         snapshot["tasks"] = f"成长任务 · 待办 {len(snapshot['todo'])} 项"
         if failed:
-            snapshot["tasks"] += f"\n{failed} 项自动操作未确认，请核对任务中心"
+            snapshot["tasks"] += f"\n{len(failed)} 项自动操作未确认，请核对任务中心"
+            snapshot["issues"]["tasks"] = f"{len(failed)} 项成长任务操作未确认"
 
-    def account(self, dt, s, full, manual):
-        accounts = self.api("/overview")["accounts"]
-        uid = self.env.get("WORKBUDDY_MONITOR_UID")
-        if uid:
-            accounts = [a for a in accounts if a["uid"] == uid]
-        if len(accounts) != 1:
-            s["issues"]["account"] = s["account"] = "请核对账号绑定及监控 UID"
-            return
-        a = accounts[0]
+    def account(self, dt, s, full, manual, a, key):
         uid = a["uid"]
-        if not re.fullmatch(r"[\w.-]+", uid) or uid in (".", ".."):
-            raise ValueError("Invalid UID")
         path = "/accounts/" + uid
-        key = "account:" + hashlib.sha256(uid.encode()).hexdigest()
         day = dt.date().isoformat()
         state = self.store.get(key, {})
         if state.get("day") != day:
-            state = {"day": day, "tries": 0, "tried": [], "claimed": {}, "last": state.get("last")}
+            state = {"day": day, "tries": 0, "tried": [], "claimed": {}, "last": state.get("last"),
+                     "new_binding": not state}
 
         def save():
             self.store.put(key, state)
 
         if state["last"]:
             s["balance"] = "未知，上次 " + state["last"]
+        personal = not a.get("enterprise") and a.get("realm", "cn") == "cn"
+        if not personal:
+            s["checkin"] = s["tasks"] = "该账号不适用"
         if a.get("disabled") or a.get("proxy_blocked"):
             reason = a.get("disabled_reason", "")
             label = "账号已禁用，请核对授权" if a.get("disabled") else "代理不可用"
@@ -193,11 +211,8 @@ class Monitor:
                 label = "账号已封禁"
             s["issues"]["account"] = s["account"] = label
             return
-        personal = not a.get("enterprise") and a.get("realm", "cn") == "cn"
-        due = dt.strftime("%H:%M") >= "07:30"
-        if not personal:
-            s["checkin"] = s["tasks"] = "该账号不适用"
-        else:
+        due = state.get("new_binding") or dt.strftime("%H:%M") >= "07:30"
+        if personal:
             # A UTC panel can still be reporting yesterday's check-in before 08:00 CST.
             # The per-account check-in endpoint also confirms already-signed days.
             if a.get("checkin_done") and dt.hour >= 8:
@@ -217,10 +232,12 @@ class Monitor:
             if full or (due and not state.get("scanned")):
                 try:
                     self.tasks(path, state, save, s, not (a.get("cooling") or a.get("paused")))
-                    state["scanned"] = True
+                    state["scanned"] = "tasks" not in s["issues"]
                     save()
                 except FAILURES:
-                    s["tasks"] = "任务查询失败，请在成长计划中核对"
+                    state["scanned"] = False
+                    save()
+                    s["issues"]["tasks"] = s["tasks"] = "任务查询失败，请在成长计划中核对"
             s["claimed"] = list(state["claimed"].values())
         if full:
             try:
@@ -231,26 +248,30 @@ class Monitor:
                                 if (match := re.search(r"\+(\d+) 积分$", text)))
                 for delay in (0, 1, 2):
                     time.sleep(delay)
-                    log = self.api("/credit_log", params=params)
+                    log = self.api("/credit_log", params={**params, "limit": 1})
                     logged_tasks = sum(int(row["credit"]) for row in log.get("by_source", [])
                                        if row["key"] == "task")
                     if logged_tasks >= confirmed:
+                        s["income_credits"] = int(log["total"])
                         s["income"] = f"{int(log['total'])} 积分"
                         break
                 else:
                     # A receipt from another panel may never enter this panel's local ledger.
                     minimum = int(log["total"]) - logged_tasks + confirmed
+                    s["income_credits"] = minimum
+                    s["income_minimum"] = True
                     s["income"] = f"至少 {minimum} 积分（含领奖回执）"
                 for row in log.get("by_source", []):
                     if row["key"] == "checkin":
                         s["checkin"] += f"（+{int(row['credit'])} 积分）"
             except FAILURES:
-                pass
+                s["issues"]["income"] = "积分流水读取失败"
         try:
             credits = self.api(path + "/balance", {})["credits"]
             if type(credits) is not int or credits < 0:
                 raise ValueError("Invalid balance")
             s["balance"] = f"{credits} 积分"
+            s["balance_credits"] = credits
             state["last"] = f"{credits} 积分（{dt:%m-%d %H:%M}）"
             save()
             s["account"] = "在线"
@@ -263,12 +284,132 @@ class Monitor:
             s["account"] = "暂停选号" if a.get("paused") else "冷却中"
             s["issues"]["account"] = s["account"]
 
+    def inspect_accounts(self, dt, s, full, manual):
+        rows = self.api("/overview")["accounts"]
+        if not isinstance(rows, list):
+            raise ValueError("Invalid account list")
+        selected = self.env.get("WORKBUDDY_MONITOR_UID", "").strip()
+        numbers = self.store.get("account_numbers", {})
+        seen = set()
+        for account in rows:
+            uid = account.get("uid") if isinstance(account, dict) else None
+            if not isinstance(uid, str) or not re.fullmatch(r"[\w.-]+", uid) or uid in (".", ".."):
+                s["issues"]["discovery"] = "已跳过无效账号记录，请检查面板"
+                continue
+            if uid in seen or selected not in ("", "*", uid):
+                continue
+            seen.add(uid)
+            key = "account:" + hashlib.sha256(uid.encode()).hexdigest()
+            if key not in numbers:
+                numbers[key] = len(numbers) + 1
+                self.store.put("account_numbers", numbers)
+            label = f"账号 {numbers[key]:02d}"
+            item = dict(label=label, issues={}, account="未知", balance="未知", checkin="未知",
+                        income="未知", tasks="任务状态未知", claimed=[], todo=[])
+            try:
+                self.account(dt, item, full, manual, account, key)
+            except FAILURES:
+                item["issues"]["account"] = item["account"] = "账号巡检异常"
+            s["accounts"].append(item)
+            for field in ("account", "balance", "checkin", "tasks", "income"):
+                issue = item["issues"].get(field)
+                # No observation (disabled, skipped, or a light scan) cannot prove recovery.
+                if not issue and (item[field] in ("未知", "任务状态未知") or
+                                  (field == "balance" and "balance_credits" not in item)):
+                    continue
+                message = f"{label} · {issue}" if issue else None
+                if issue:
+                    s["issues"][label + "/" + field] = message
+                self.alert(key + ":" + field, message, dt.timestamp())
+
+        accounts = s["accounts"]
+        accounts.sort(key=lambda a: a["label"])
+        if not accounts:
+            s["issues"]["discovery"] = s["account"] = "无可巡检账号，请检查绑定及监控范围"
+            return
+        online = sum(a["account"] == "在线" for a in accounts)
+        personal = [a for a in accounts if a["checkin"] != "该账号不适用"]
+        signed = sum(a["checkin"].startswith("已签到") for a in personal)
+        s["summary"] = dict(count=len(accounts), online=online, signed=signed,
+                            checkin_accounts=len(personal))
+        if len(accounts) == 1:
+            for field in ("account", "checkin", "tasks", "balance", "income", "claimed", "todo"):
+                s[field] = accounts[0][field]
+        else:
+            s["account"] = f"{online}/{len(accounts)} 在线"
+            s["checkin"] = f"{signed}/{len(personal)} 已签到" if personal else "不适用"
+            for field in ("claimed", "todo"):
+                s[field] = [a["label"] + " · " + text for a in accounts for text in a[field]]
+            s["tasks"] = f"已领奖 {len(s['claimed'])} 项 · 待办 {len(s['todo'])} 项"
+        for field in ("balance", "income"):
+            metric = field + "_credits"
+            values = [a[metric] for a in accounts if metric in a]
+            s["summary"][metric] = sum(values) if values else None
+            s["summary"][field + "_known"] = len(values)
+            if len(accounts) > 1 and values:
+                prefix = "至少 " if field == "income" and any(a.get("income_minimum") for a in accounts) else ""
+                suffix = f"（已核实 {len(values)}/{len(accounts)}）" if len(values) < len(accounts) else ""
+                s[field] = f"{prefix}{sum(values)} 积分{suffix}"
+
+    def listingo_quota(self, dt):
+        secret = self.env.get("LISTINGO_WORKBUDDY_API_KEY", "").strip()
+        if not secret:
+            return
+        name = quota_key(secret)
+        try:
+            key = next((k for k in self.api("/keys")["keys"] if k.get("secret") == secret), None)
+            if not key:
+                self.alert("listingo_key", "Listingo 专用密钥不存在", dt.timestamp())
+                raise ValueError("Missing key")
+            groups = set(key.get("groups", []))
+            accounts = [a for a in self.api("/overview")["accounts"]
+                        if groups.intersection(a.get("groups", [])) and a.get("realm", "cn") == "cn"
+                        and not any(a.get(k) for k in ("disabled", "proxy_blocked", "paused", "cooling"))]
+            credits = [a.get("credits") for a in accounts]
+            snapshot = dict(known=True, updated_at=dt.timestamp(), eligible_accounts=len(accounts),
+                            balance=sum(credits) if credits and all(type(v) is int and v >= 0 for v in credits) else None)
+            exhausted = False
+            for period, used in (("daily", "today"), ("total", "used")):
+                values = snapshot[period] = {}
+                for unit in ("requests", "tokens", "credits"):
+                    limit = key[period + "_limit"].get(unit, 0)
+                    consumed = key[used][unit]
+                    if any(type(v) not in (float, int) or v < 0 for v in (limit, consumed)):
+                        raise ValueError("Invalid quota data")
+                    remaining = max(0, limit - consumed) if limit else None
+                    exhausted |= remaining == 0
+                    values[unit] = dict(limit=limit or None, used=consumed, remaining=remaining)
+            issue = None
+            if key.get("expired") or not key.get("enabled"):
+                issue = "专用密钥失效"
+            elif not accounts:
+                issue = "无可用授权账号"
+            elif exhausted or snapshot["balance"] == 0:
+                issue = "额度耗尽"
+            snapshot["blocked"] = issue is not None
+            self.store.put(name, snapshot)
+            self.alert("listingo_key", "Listingo " + issue if issue else None, dt.timestamp())
+        except FAILURES:
+            self.store.put(name, {"known": False, "updated_at": self.store.get(name, {}).get("updated_at")})
+
     def events(self):
         with self.store.db() as db:
-            rows = db.execute("SELECT id,outcome FROM events WHERE id>? AND channel='wb' ORDER BY id",
+            rows = db.execute("SELECT id,outcome,channel FROM events WHERE id>? AND channel IN ('wb','listingo') "
+                              "AND COALESCE(route,'') != 'dedicated' ORDER BY id",
                               (self.store.get("cursor", 0),)).fetchall()
         streak = self.store.get("streak", 0)
-        for i, outcome in rows:
+        limited = self.store.get("listingo_limited", 0)
+        for i, outcome, channel in rows:
+            if channel == "listingo":
+                limited = limited + 1 if outcome == "workbuddy_rate_limited" else 0
+                if outcome in ("unexpected_route", "paid_route_blocked"):
+                    self.alert(outcome, "Listingo " + ERRORS[outcome], time.time())
+                elif outcome == "ok":
+                    self.alert("listingo", None, time.time())
+                elif outcome in ERRORS and (outcome != "workbuddy_rate_limited" or
+                                            limited >= int(self.env.get("MONITOR_FAILURE_THRESHOLD", 3))):
+                    self.alert("listingo", "Listingo " + ERRORS[outcome], time.time())
+                continue
             if outcome == "ok":
                 streak = 0
                 self.alert("traffic", None, time.time())
@@ -282,10 +423,11 @@ class Monitor:
         if rows:
             self.store.put("cursor", rows[-1][0])
             self.store.put("streak", streak)
+            self.store.put("listingo_limited", limited)
 
     def inspect(self, dt, full, manual=False):
         day = dt.date().isoformat()
-        s = dict(time=dt.strftime("%m-%d %H:%M"), issues={}, account="未知", balance="未知",
+        s = dict(time=dt.strftime("%m-%d %H:%M"), issues={}, accounts=[], account="未知", balance="未知",
                  checkin="未知", income="未知", tasks="任务状态未知", todo=[], gateway="未知",
                  circuit="未知", probe="未执行", stats=self.store.stats(day))
         issues = s["issues"]
@@ -299,12 +441,13 @@ class Monitor:
         except FAILURES:
             issues["gateway"] = s["gateway"] = "网关状态接口不可用"
         try:
-            self.account(dt, s, full, manual)
+            self.inspect_accounts(dt, s, full, manual)
         except FAILURES:
             issues["panel"] = "面板不可用或管理凭据异常"
             previous = self.store.get("latest", {})
             if previous.get("balance", "").endswith("积分"):
                 s["balance"] = f"未知，上次 {previous['balance']}（{previous['time']}）"
+        self.listingo_quota(dt)
         if full and "gateway" not in issues:
             start = time.monotonic()
             try:
@@ -329,14 +472,12 @@ class Monitor:
             threshold = int(self.env.get("MONITOR_MIN_SUCCESS_PERCENT", 90))
             if total >= int(self.env.get("MONITOR_MIN_CALLS", 10)) and n * 100 < threshold * total:
                 issues[channel + "_rate"] = f"{label} 今日成功率低于 {threshold}%"
-        for key in ("gateway", "panel", "account", "balance", "checkin", "circuit", "probe", "wb_rate", "gateway_rate"):
+        for key in ("gateway", "panel", "discovery", "circuit", "probe", "wb_rate", "gateway_rate"):
             if key == "probe" and not (s["probe"].startswith("正常") or key in issues):
                 continue
-            if key in ("balance", "checkin", "account") and "panel" in issues:
+            if key == "discovery" and "panel" in issues:
                 continue
             if key == "circuit" and "gateway" in issues:
-                continue
-            if key in ("balance", "checkin") and "account" in issues and s["checkin"] == "未知":
                 continue
             if key in ("gateway", "panel") and key in issues:
                 try:

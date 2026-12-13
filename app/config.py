@@ -93,12 +93,25 @@ class Settings:
     workbuddy_cooldown: float = 120
     routing_policy: str = "split_by_modality"
     monitor_db: str = ""
+    listingo_api_keys: tuple[str, ...] = field(default=(), repr=False)
+    listingo_workbuddy_key: str = field(default="", repr=False)
+    listingo_concurrency: int = 2
 
     def __post_init__(self) -> None:
         if not self.api_keys or not all(self.api_keys) or not self.admin_token:
             raise ValueError("Configure GATEWAY_API_KEYS and GATEWAY_ADMIN_TOKEN")
         if self.admin_token in self.api_keys:
             raise ValueError("Use a separate admin token")
+        dedicated = self.listingo_api_keys
+        if self.listingo_workbuddy_key:
+            dedicated += (self.listingo_workbuddy_key,)
+        if (not all(k.strip() and k == k.strip() for k in dedicated)
+                or len(set(dedicated)) != len(dedicated)
+                or set(dedicated).intersection((*self.api_keys, self.admin_token, self.workbuddy_key,
+                                                self.trae_key, self.l2_key))):
+            raise ValueError("Listingo requires distinct client and Sidecar credentials")
+        if self.listingo_concurrency < 1:
+            raise ValueError("Listingo concurrency must be positive")
         validate_profiles(self.profiles)
         if bool(self.l2_key) != bool(self.l2_model):
             raise ValueError("Configure L2_API_KEY and L2_MODEL together")
@@ -148,10 +161,16 @@ class Settings:
     def from_env(cls) -> "Settings":
         load_dotenv()
         env = os.environ
+        panel_key = env.get("WORKBUDDY_PANEL_TOKEN", "").strip()
+        if panel_key and panel_key == env.get("LISTINGO_WORKBUDDY_API_KEY", "").strip():
+            raise ValueError("Use a dedicated WorkBuddy client key, never the panel token")
         profile_file = env.get("L1_PROFILES_FILE", "").strip()
         return cls(
             api_keys=tuple(key.strip() for key in env.get("GATEWAY_API_KEYS", "").split(",") if key.strip()),
             admin_token=env.get("GATEWAY_ADMIN_TOKEN", "").strip(),
+            listingo_api_keys=tuple(k.strip() for k in env.get("LISTINGO_API_KEYS", "").split(",") if k.strip()),
+            listingo_workbuddy_key=env.get("LISTINGO_WORKBUDDY_API_KEY", "").strip(),
+            listingo_concurrency=int(env.get("LISTINGO_MAX_CONCURRENCY", "2")),
             l2_url=env.get("L2_BASE_URL", cls.l2_url).strip(),
             l2_key=env.get("L2_API_KEY", "").strip(),
             l2_model=env.get("L2_MODEL", "").strip(),

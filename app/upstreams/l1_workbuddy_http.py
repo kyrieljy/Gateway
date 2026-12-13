@@ -21,18 +21,23 @@ def error_from(status: int, error: dict, retry_after: str = "") -> UpstreamError
     code = error.get("code")
     kind = error.get("type")
     delay = int(retry_after) if retry_after.isascii() and retry_after.isdigit() and len(retry_after) <= 9 else None
-    if (code in ("content_filter", "content_policy_violation", "content_policy_rejected")
+    if (code in ("content_filter", "content_blocked", "content_policy_violation", "content_policy_rejected")
             or kind in ("content_filter", "content_policy_violation", "content_policy_rejected")):
         return UpstreamError(422, "upstream_content_filtered", "Upstream filtered the response")
-    if code == "key_quota_exceeded":
+    if code in ("key_quota_exceeded", "insufficient_quota", "quota_exhausted", "insufficient_credits"):
         return UpstreamError(429, "workbuddy_quota_exhausted", "WorkBuddy client quota is exhausted", retry_after=delay)
     if code in ("model_unavailable", "model_locked"):
         return UpstreamError(503, "workbuddy_model_unavailable", "WorkBuddy model is unavailable", retry_after=delay)
-    if (status in {401, 403} or code in ("key_disabled", "key_expired", "key_deleted", "model_not_allowed")
+    if code in ("upstream_busy", "queue_full"):
+        return UpstreamError(503, "workbuddy_busy", "WorkBuddy capacity full", retry_after=delay or 5)
+    if code in ("no_available_account", "no_healthy_account"):
+        return UpstreamError(503, "workbuddy_no_available_account", "No eligible account", retry_after=delay)
+    if (status in {401, 403} or code in ("key_disabled", "key_expired", "key_deleted", "model_not_allowed",
+                                        "invalid_api_key", "target_not_allowed")
             or kind in ("authentication_error", "permission_error")):
         return UpstreamError(502, "workbuddy_auth_error", "WorkBuddy authentication or model access failed")
     if status == 429 or kind == "rate_limit_error" or code == "rate_limit_exceeded":
-        return UpstreamError(429, "workbuddy_rate_limited", "WorkBuddy rate limit reached", retry_after=delay)
+        return UpstreamError(429, "workbuddy_rate_limited", "WorkBuddy rate limit reached", retry_after=delay or 30)
     if status == 408 or status == 504:
         return UpstreamError(504, "workbuddy_timeout", "WorkBuddy timed out")
     if status >= 500:
@@ -57,16 +62,17 @@ def parse_document(body: bytes) -> dict:
 
 
 class WorkBuddyUpstream:
-    def __init__(self, settings: Settings, client: httpx.AsyncClient):
+    def __init__(self, settings: Settings, client: httpx.AsyncClient, *, key: str | None = None):
         self.settings = settings
         self.client = client
         self.base = completion_url_base(settings.workbuddy_url)
-        self.headers = {"Authorization": f"Bearer {settings.workbuddy_key}"}
+        self.headers = {"Authorization": f"Bearer {settings.workbuddy_key if key is None else key}"}
 
     async def _request(self, method: str, url: str, payload: dict | None = None) -> dict | UpstreamReply:
         try:
             async with self.client.stream(
-                method, url, headers=self.headers, json=payload, timeout=self.settings.workbuddy_timeout,
+                method, url, headers=self.headers,
+                json=payload, timeout=self.settings.workbuddy_timeout,
             ) as response:
                 if not response.is_success:
                     try:

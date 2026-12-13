@@ -2,15 +2,17 @@ import asyncio
 import json
 import logging
 import math
+import time
 from collections import Counter, deque
 from dataclasses import dataclass
 from time import monotonic
 from typing import Awaitable, TypeVar
 
+from .capacity import Capacity, ImagePool
 from .circuit_breaker import CircuitBreaker
 from .config import Settings
 from .errors import GatewayError, InvalidJSON, NeedsLogin, RateLimited, SiteLimited, UpstreamError
-from .media import PreparedImage
+from .media import PreparedImage, prepare_images
 from .sanitizer import clean_with_repair
 from .schemas import ChatRequest
 from .upstreams.base import OfficialUpstream, ProfiledUpstream, UpstreamReply, WebUpstream
@@ -132,7 +134,8 @@ def log_invalid_json(text: str, upstream: str) -> None:
 
 class GatewayRouter:
     def __init__(self, settings: Settings, l2: OfficialUpstream, l1: WebUpstream | dict[str, WebUpstream] | None,
-                 trae: ProfiledUpstream | None = None, workbuddy: ProfiledUpstream | None = None):
+                 trae: ProfiledUpstream | None = None, workbuddy: ProfiledUpstream | None = None,
+                 listingo: ProfiledUpstream | None = None):
         self.settings = settings
         self.l2 = l2
         if l1 is not None and not isinstance(l1, dict):
@@ -158,14 +161,95 @@ class GatewayRouter:
         )
         self.repairs: Counter[str] = Counter()
         self.recorder = None
+        self.metrics = Capacity()
+        self.images = ImagePool(max(4, min(12, settings.workbuddy_concurrency)))
+        self.listingo = HttpSlots(
+            "workbuddy", listingo if settings.workbuddy_enabled and settings.listingo_workbuddy_key
+            and settings.listingo_api_keys else None,
+            settings.listingo_concurrency, settings.workbuddy_timeout, settings.workbuddy_supports_vision,
+            CircuitBreaker(settings.workbuddy_cooldown, threshold=settings.workbuddy_failure_threshold),
+        )
+        self.model_blocks = {}
+        self.transport_circuit = CircuitBreaker(settings.workbuddy_cooldown,
+                                                threshold=settings.workbuddy_failure_threshold)
+        self.transport_epoch = 0
+
+    def notify_listingo(self, event):
+        if self.recorder:
+            self.recorder.emit("listingo", event)
+
+    def capacity(self):
+        status = self.status()
+        result = {}
+        for key, lane in (("workbuddy", self.workbuddy), ("trae", self.trae), ("listingo", self.listingo)):
+            info = self._http_status(lane)
+            dedicated = lane is self.listingo
+            limit = min(lane.limit, self.workbuddy.limit) if dedicated else lane.limit
+            available = info["available"]
+            result[key] = dict(enabled=bool(lane.upstream), supports_vision=lane.supports_vision,
+                               max_concurrency=lane.limit, effective_limit=limit if lane.upstream else 0,
+                               in_flight=lane.running, available=available,
+                               circuit=info["state"], last_error=info["last_error"],
+                               recovery_at=time.time() + info["cooldown_seconds"]
+                               if info["state"] == "open" else None)
+        for vision, label in ((False, "text"), (True, "vision")):
+            delay = self.model_blocks.get(self._model(vision), 0) - monotonic()
+            result["listingo"][label + "_available"] = (0 if delay > 0 or (vision and not self.listingo.supports_vision)
+                                                       else result["listingo"]["available"])
+            result["listingo"][label + "_recovery_at"] = time.time() + delay if delay > 0 else None
+        result["listingo"]["available"] = max(result["listingo"]["text_available"],
+                                                result["listingo"]["vision_available"])
+        result["web"] = dict(enabled=bool(self.profiles), supports_vision=True,
+                             max_concurrency=status["l1_total_slots"], effective_limit=status["l1_total_slots"],
+                             in_flight=status["l1_running_slots"], available=status["l1_available_slots"],
+                             circuit=status["l1_state"], recovery_at=time.time() + status["l1_cooldown_seconds"]
+                             if status["l1_cooldown_seconds"] else None)
+        result["official"] = dict(enabled=self.settings.l2_active, supports_vision=True, max_concurrency=None,
+                                  effective_limit=None, in_flight=self.metrics.running["official"], available=None,
+                                  circuit=None, recovery_at=None)
+        for key, item in result.items():
+            item.update(self.metrics.snapshot(key))
+        return {"channels": result, "gateway": self.metrics.snapshot("gateway"), "as_of": time.time()}
+
+    def shared_free(self):
+        if self.workbuddy.probing or self.transport_circuit.state == "open":
+            return 0
+        if self.transport_circuit.state == "half_open":
+            return int(not self.workbuddy.running)
+        return max(0, self.workbuddy.limit - self.workbuddy.running)
+
+    def _model(self, vision):
+        return ((self.settings.workbuddy_vision_model if vision else "")
+                or self.settings.workbuddy_model).removeprefix("cn:")
+
+    async def prepare(self, request, deadline, *, dedicated=False):
+        if not request.has_images:
+            return ()
+        return await before_deadline(self.images.prepare(prepare_images, request,
+                                     "workbuddy_busy" if dedicated else "gateway_busy"),
+                                     deadline - monotonic(), "request_timeout")
+
+    async def complete_listingo(self, request, deadline):
+        # This path cannot construct an automatic candidate list.
+        if request.model != "doubao-workbuddy-only":
+            raise GatewayError(403, "model_not_allowed", "Model not allowed")
+        return await self._http(self.listingo, request, None, deadline)
 
     def _http_status(self, lane: HttpSlots) -> dict:
+        available = lane.available
+        cooldown = lane.circuit.remaining_cooldown
+        state = lane.circuit.state if lane.upstream else "disabled"
+        if lane.name == "workbuddy" and lane.upstream:
+            available = min(available, self.shared_free())
+            cooldown = max(cooldown, self.transport_circuit.remaining_cooldown)
+            if state == "closed" or (state == "half_open" and cooldown):
+                state = self.transport_circuit.state if self.transport_circuit.state != "closed" else state
         return {
-            "state": lane.circuit.state if lane.upstream else "disabled",
+            "state": state,
             "slots": lane.limit if lane.upstream else 0,
             "running": lane.running,
-            "available": lane.available,
-            "cooldown_seconds": round(lane.circuit.remaining_cooldown, 2),
+            "available": available,
+            "cooldown_seconds": round(cooldown, 2),
             "last_error": lane.last_error,
             "success": self.outcomes[f"{lane.name}_success"],
             "failure": self.outcomes[f"{lane.name}_failure"],
@@ -326,6 +410,9 @@ class GatewayRouter:
                     reason = "upstream_budget_exhausted"
                 continue
             try:
+                if channel == "l2_official" and reason != "none":
+                    self.metrics.count("official", "paid_fallbacks")
+                    self.metrics.count("gateway", "paid_fallbacks")
                 if channel == "l1_web":
                     result = await self._web(request, images, attempt_deadline)
                 elif channel in lanes:
@@ -334,6 +421,8 @@ class GatewayRouter:
                     result = await self._official(request, attempt_deadline)
                 if reason != "none":
                     self.fallbacks[reason] += 1
+                    self.metrics.count("gateway", "fallbacks")
+                    self.metrics.count(channel.removeprefix("l1_").removeprefix("l2_"), "fallbacks")
                     return Result(result.reply, result.upstream, reason, result.profile_id)
                 return result
             except GatewayError as error:
@@ -357,48 +446,125 @@ class GatewayRouter:
             raise
         if reply.repair_kind:
             self.repairs[channel] += 1
+            self.metrics.count(channel.removeprefix("l1_").removeprefix("l2_"), "json_repairs")
         return reply
 
-    async def _http(self, lane: HttpSlots, request: ChatRequest, images: tuple[PreparedImage, ...],
+    async def _http(self, lane: HttpSlots, request: ChatRequest, images: tuple[PreparedImage, ...] | None,
                     deadline: float) -> Result:
         name = lane.name
+        dedicated = lane is self.listingo
+        labels = ("workbuddy", "listingo") if dedicated else (name,)
+        self.metrics.count(name, "requests")
         if lane.upstream is None:
+            if dedicated:
+                self.notify_listingo("workbuddy_disabled")
             raise GatewayError(503, f"{name}_disabled", "HTTP upstream is disabled")
-        if not lane.available:
+        vision = request.has_images if dedicated else bool(images)
+        model = self._model(vision)
+        if dedicated:
+            if vision and not lane.supports_vision:
+                raise GatewayError(400, "workbuddy_vision_unsupported", "Vision is disabled")
+            remaining = self.model_blocks.get(model, 0) - monotonic()
+            if remaining > 0:
+                raise GatewayError(503, "workbuddy_model_unavailable", "Model unavailable",
+                                   retry_after=math.ceil(remaining))
+            if lane.circuit.login_required:
+                raise GatewayError(502, "workbuddy_auth_error", "Dedicated credential unavailable")
+        if name == "workbuddy" and self.transport_circuit.state == "open":
+            raise GatewayError(503, "workbuddy_circuit_open", "WorkBuddy transport unavailable",
+                               retry_after=max(1, math.ceil(self.transport_circuit.remaining_cooldown)))
+        if not lane.available or (name == "workbuddy" and not self.shared_free()):
             if lane.circuit.state == "open" and not lane.probing:
+                if dedicated and lane.last_error in {"workbuddy_quota_exhausted", "workbuddy_no_available_account"}:
+                    raise GatewayError(429 if lane.last_error == "workbuddy_quota_exhausted" else 503,
+                                       lane.last_error, "Dedicated channel paused",
+                                       retry_after=max(1, math.ceil(lane.circuit.remaining_cooldown)))
                 raise GatewayError(503, f"{name}_circuit_open", "HTTP upstream is cooling down",
-                                   retry_after=math.ceil(lane.circuit.remaining_cooldown))
+                                   retry_after=max(1, math.ceil(lane.circuit.remaining_cooldown)))
+            for label in labels:
+                self.metrics.count(label, "busy")
             raise GatewayError(503, f"{name}_busy", "All available upstream slots are busy", retry_after=5)
         lane.running += 1
+        transport_epoch = self.transport_epoch
+        if dedicated:
+            self.workbuddy.running += 1
         epoch = lane.epoch
         try:
+            if dedicated:
+                images = await self.prepare(request, deadline, dedicated=True)
+                if (epoch != lane.epoch or transport_epoch != self.transport_epoch
+                        or self.model_blocks.get(model, 0) > monotonic()):
+                    raise GatewayError(503, "workbuddy_circuit_open", "Channel paused", retry_after=5)
+            try:
+                result = await self._dispatch_http(lane, request, images, deadline, labels, epoch, model)
+            except GatewayError as error:
+                if (name == "workbuddy" and transport_epoch == self.transport_epoch
+                        and error.code == "workbuddy_network_error"):
+                    self.transport_circuit.failure()
+                    if self.transport_circuit.state == "open":
+                        self.transport_epoch += 1
+                raise
+            if name == "workbuddy" and transport_epoch == self.transport_epoch:
+                self.transport_circuit.success()
+            return result
+        finally:
+            lane.running -= 1
+            if dedicated:
+                self.workbuddy.running -= 1
+
+    async def _dispatch_http(self, lane, request, images, deadline, labels, epoch, model):
+        name = lane.name
+        dedicated = lane is self.listingo
+        try:
             timeout = min(lane.timeout, deadline - monotonic())
-            raw = await before_deadline(lane.upstream.complete(request, images), timeout, f"{name}_timeout")
+            with self.metrics.attempt(*labels):
+                try:
+                    raw = await before_deadline(lane.upstream.complete(request, images), timeout, f"{name}_timeout")
+                except GatewayError as error:
+                    if dedicated and error.code == "workbuddy_first_content_timeout":
+                        raise GatewayError(504, "workbuddy_timeout", "First content timed out") from None
+                    raise
+                reply = self._validate(raw, request, f"l1_{name}")
             if epoch == lane.epoch:
                 lane.circuit.success()
                 lane.last_error = None
-            reply = self._validate(raw, request, f"l1_{name}")
+                if dedicated:
+                    self.notify_listingo("ok")
+            if dedicated and reply.repair_kind:
+                self.metrics.count("listingo", "json_repairs")
             self.outcomes[f"{name}_success"] += 1
-            if lane is self.workbuddy and self.recorder:
-                self.recorder.emit("wb", "ok")
+            if name == "workbuddy" and self.recorder:
+                self.recorder.emit("wb", "ok", "dedicated" if dedicated else "")
             return Result(reply, f"l1_{name}")
         except GatewayError as error:
-            if lane is self.workbuddy and self.recorder:
-                self.recorder.emit("wb", error.code)
+            if dedicated:
+                self.notify_listingo(error.code)
+            if name == "workbuddy" and self.recorder:
+                self.recorder.emit("wb", error.code, "dedicated" if dedicated else "")
             error.dispatched = True
             self.outcomes[f"{name}_failure"] += 1
             if isinstance(error, InvalidJSON):
                 self.outcomes[f"{name}_invalid_json"] += 1
             if epoch == lane.epoch:
                 lane.last_error = error.code
-                if error.code not in {"invalid_json", "upstream_content_filtered",
-                                      f"{name}_request_rejected", "workbuddy_model_unavailable"}:
+                if dedicated and error.code == "workbuddy_auth_error":
+                    lane.circuit.require_login()
+                    lane.epoch += 1
+                elif dedicated and error.code in {"workbuddy_quota_exhausted", "workbuddy_no_available_account"}:
+                    lane.circuit.failure(force_open=True)
+                    if error.retry_after:
+                        lane.circuit.open_until = monotonic() + error.retry_after
+                    lane.epoch += 1
+                elif dedicated and error.code == "workbuddy_model_unavailable":
+                    self.model_blocks[model] = monotonic() + (error.retry_after or self.settings.workbuddy_cooldown)
+                elif error.code not in {"invalid_json", "upstream_content_filtered", "workbuddy_busy",
+                                        f"{name}_request_rejected", "workbuddy_model_unavailable"}:
                     lane.circuit.failure()
                     if lane.circuit.state == "open":
                         lane.epoch += 1
+                        if dedicated:
+                            self.notify_listingo("workbuddy_circuit_open")
             raise
-        finally:
-            lane.running -= 1
 
     async def probe_http(self, lane: HttpSlots) -> None:
         if lane.upstream is None:
@@ -406,8 +572,11 @@ class GatewayRouter:
         if lane.running or lane.probing:
             raise GatewayError(409, f"{lane.name}_busy", "HTTP upstream is currently busy")
         lane.probing = True
+        self.metrics.count(lane.name, "probes")
         try:
             await before_deadline(lane.upstream.probe(), lane.timeout, f"{lane.name}_timeout")
+            if lane is self.workbuddy:
+                self.transport_circuit.success()
             lane.circuit.success()
             lane.last_error = None
         except GatewayError as error:
@@ -417,6 +586,7 @@ class GatewayRouter:
             lane.probing = False
 
     async def _web(self, request: ChatRequest, images: tuple[PreparedImage, ...], deadline: float) -> Result:
+        self.metrics.count("web", "requests")
         if not self.profiles:
             raise GatewayError(503, "l1_disabled", "Web upstream is disabled")
         if self.site_limited:
@@ -427,6 +597,7 @@ class GatewayRouter:
             states = {candidate.state for candidate in self.order}
             if states & {"closed", "half_open"}:
                 self.outcomes["l1_busy"] += 1
+                self.metrics.count("web", "busy")
                 raise GatewayError(503, "l1_busy", "All available web slots are busy", retry_after=5)
             if states == {"needs_login"}:
                 raise NeedsLogin()
@@ -442,8 +613,9 @@ class GatewayRouter:
         epoch = profile.epoch
         try:
             timeout = min(self.settings.l1_timeout, deadline - monotonic())
-            raw = await before_deadline(profile.web.complete(request, images), timeout, "l1_timeout")
-            reply = self._validate(raw, request, "l1_web")
+            with self.metrics.attempt("web"):
+                raw = await before_deadline(profile.web.complete(request, images), timeout, "l1_timeout")
+                reply = self._validate(raw, request, "l1_web")
             if epoch == profile.epoch:
                 profile.success()
             self.outcomes["l1_success"] += 1
@@ -457,13 +629,15 @@ class GatewayRouter:
             profile.running -= 1
 
     async def _official(self, request: ChatRequest, deadline: float) -> Result:
+        self.metrics.count("official", "requests")
         if not self.settings.l2_active:
             code = "l2_unconfigured" if self.settings.l2_fallback_enabled else "l2_disabled"
             raise GatewayError(503, code, "Official upstream is unavailable")
         try:
             timeout = min(self.settings.l2_timeout, deadline - monotonic())
-            raw = await before_deadline(self.l2.complete(request), timeout, "l2_timeout")
-            reply = self._validate(raw, request, "l2_official")
+            with self.metrics.attempt("official"):
+                raw = await before_deadline(self.l2.complete(request), timeout, "l2_timeout")
+                reply = self._validate(raw, request, "l2_official")
             self.outcomes["l2_success"] += 1
             return Result(reply, "l2_official")
         except GatewayError as error:

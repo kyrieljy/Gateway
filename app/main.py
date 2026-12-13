@@ -1,8 +1,10 @@
 import asyncio
 import hashlib
 import logging
+import re
 import secrets
 import time
+from contextvars import ContextVar
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
@@ -14,8 +16,8 @@ from starlette.requests import ClientDisconnect
 
 from .config import Settings
 from .errors import GatewayError
-from .media import MAX_BODY_BYTES, prepare_images
-from .monitor_store import Recorder, Store, now
+from .media import MAX_BODY_BYTES
+from .monitor_store import Recorder, Store, now, read_quota
 from .replay import ReplayWindow
 from .router import GatewayRouter, before_deadline
 from .schemas import MODELS, ChatRequest
@@ -25,6 +27,13 @@ from .upstreams.l1_workbuddy_http import WorkBuddyUpstream
 from .upstreams.l2_official import ArkUpstream
 
 logger = logging.getLogger("uvicorn.error")
+request_id = ContextVar("gateway_request_id", default="")
+
+
+async def forward_id(request: httpx.Request):
+    if request_id.get():
+        request.headers["X-Request-ID"] = request_id.get()
+
 
 def require_token(request: Request, tokens: tuple[str, ...]) -> bytes:
     scheme, _, token = request.headers.get("authorization", "").partition(" ")
@@ -36,7 +45,18 @@ def require_token(request: Request, tokens: tuple[str, ...]) -> bytes:
     return provided
 
 
-async def read_chat(request: Request, client_token: bytes) -> tuple[ChatRequest, bytes]:
+def client_identity(request, settings):
+    token = require_token(request, settings.api_keys + settings.listingo_api_keys)
+    return token, any(secrets.compare_digest(token, key.encode()) for key in settings.listingo_api_keys)
+
+
+def identifier(request, name):
+    values = request.headers.getlist(name)
+    return values[0] if len(values) == 1 and re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}", values[0]) else ""
+
+
+async def read_chat(request: Request, client_token: bytes, tenant: str = "", *,
+                    dedicated=False) -> tuple[ChatRequest, bytes]:
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > MAX_BODY_BYTES:
@@ -44,11 +64,16 @@ async def read_chat(request: Request, client_token: bytes) -> tuple[ChatRequest,
         body.extend(chunk)
     try:
         chat = ChatRequest.model_validate_json(body)
-    except (ValidationError, RecursionError):
+    except ValidationError as error:
+        if dedicated and any(item["loc"] == ("model",) and item["type"] == "literal_error"
+                             for item in error.errors(include_input=False, include_url=False)):
+            raise GatewayError(403, "model_not_allowed", "Model not allowed") from None
+        raise GatewayError(400, "invalid_request", "Invalid chat completion request") from None
+    except RecursionError:
         raise GatewayError(400, "invalid_request", "Invalid chat completion request") from None
     if chat.stream:
         raise GatewayError(400, "stream_unsupported", "This endpoint supports non-streaming requests")
-    digest = hashlib.sha256(client_token + b"\x00")
+    digest = hashlib.sha256(hashlib.sha256(client_token).digest() + tenant.encode() + b"\x00")
     digest.update(body)
     return chat, digest.digest()
 
@@ -81,15 +106,18 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         async with httpx.AsyncClient(
+            event_hooks={"request": [forward_id]},
             transport=transport,
             timeout=settings.l2_timeout,
             follow_redirects=False,
         ) as client, httpx.AsyncClient(
+            event_hooks={"request": [forward_id]},
             transport=trae_transport,
             timeout=settings.trae_timeout,
             follow_redirects=False,
             trust_env=False,
         ) as trae_client, httpx.AsyncClient(
+            event_hooks={"request": [forward_id]},
             transport=workbuddy_transport,
             timeout=settings.workbuddy_timeout,
             follow_redirects=False,
@@ -97,7 +125,9 @@ def create_app(
         ) as workbuddy_client:
             trae = TraeUpstream(settings, trae_client) if settings.trae_enabled else None
             workbuddy = WorkBuddyUpstream(settings, workbuddy_client) if settings.workbuddy_enabled else None
-            app.state.router = GatewayRouter(settings, ArkUpstream(settings, client), l1, trae, workbuddy)
+            dedicated = WorkBuddyUpstream(settings, workbuddy_client, key=settings.listingo_workbuddy_key) \
+                if settings.listingo_workbuddy_key else None
+            app.state.router = GatewayRouter(settings, ArkUpstream(settings, client), l1, trae, workbuddy, dedicated)
             recorder = Recorder(settings.monitor_db) if settings.monitor_db else None
             app.state.router.recorder = recorder
             writer = asyncio.create_task(recorder.run()) if recorder else None
@@ -106,6 +136,7 @@ def create_app(
                 yield
             finally:
                 await app.state.replays.close()
+                app.state.router.images.close()
                 if recorder and writer:
                     await recorder.queue.put(None)
                     await writer
@@ -116,8 +147,12 @@ def create_app(
     @app.middleware("http")
     async def request_metadata(request: Request, call_next):
         request.state.started = time.monotonic()
-        request.state.request_id = uuid4().hex
-        response = await call_next(request)
+        request.state.request_id = identifier(request, "X-Request-ID") or uuid4().hex
+        context = request_id.set(request.state.request_id)
+        try:
+            response = await call_next(request)
+        finally:
+            request_id.reset(context)
         response.headers["X-Request-ID"] = request.state.request_id
         response.headers["X-Gateway-Latency-Ms"] = str(int((time.monotonic() - request.state.started) * 1000))
         return response
@@ -144,6 +179,19 @@ def create_app(
     async def status(request: Request):
         require_token(request, (settings.admin_token,))
         return request.app.state.router.status()
+
+    @app.get("/admin/capacity")
+    async def capacity(request: Request):
+        require_token(request, (settings.admin_token,))
+        result = request.app.state.router.capacity()
+        quota = None
+        if settings.monitor_db:
+            quota = await asyncio.to_thread(read_quota, settings.monitor_db, settings.listingo_workbuddy_key)
+        result["channels"]["listingo"]["quota"] = {
+            "known": False, "updated_at": None, "daily": None, "total": None, "balance": None, **(quota or {})}
+        if quota and quota.get("blocked"):
+            result["channels"]["listingo"].update(available=0, text_available=0, vision_available=0)
+        return result
 
     @app.post("/admin/circuit/reset")
     async def reset(request: Request, profile_id: str | None = None, site: bool = False):
@@ -193,27 +241,47 @@ def create_app(
 
     @app.get("/v1/models")
     async def models(request: Request):
-        require_token(request, settings.api_keys)
+        _, dedicated = client_identity(request, settings)
+        allowed = ("doubao-workbuddy-only",) if dedicated else MODELS
         return {
             "object": "list",
-            "data": [{"id": model, "object": "model", "created": 0, "owned_by": "doubao-gateway"} for model in MODELS],
+            "data": [{"id": model, "object": "model", "created": 0, "owned_by": "doubao-gateway"} for model in allowed],
         }
 
     @app.post("/v1/chat/completions")
     async def completion(request: Request):
-        token = require_token(request, settings.api_keys)
-        deadline = request.state.started + settings.total_timeout
+        token, dedicated = client_identity(request, settings)
+        router = request.app.state.router
+        tenant = identifier(request, "X-Tenant-ID")
+        deadline = request.state.started + min(settings.total_timeout, 210)
+        router.metrics.count("gateway", "requests")
+        if dedicated:
+            router.metrics.count("listingo", "requests")
         try:
-            chat, key = await before_deadline(read_chat(request, token), deadline - time.monotonic(), "request_timeout")
+            chat, key = await before_deadline(read_chat(request, token, tenant, dedicated=dedicated),
+                                              deadline - time.monotonic(), "request_timeout")
         except ClientDisconnect:
             raise GatewayError(400, "client_disconnected", "Request body was interrupted") from None
+        if dedicated and chat.model != "doubao-workbuddy-only":
+            router.metrics.count("listingo", "forbidden")
+            if chat.model in {"doubao-official-only", "doubao-gateway"}:
+                router.notify_listingo("paid_route_blocked")
+            raise GatewayError(403, "model_not_allowed", "Model not allowed")
+
         async def complete():
-            router = request.app.state.router
+            images = ()
             try:
-                images = await before_deadline(
-                    asyncio.to_thread(prepare_images, chat), deadline - time.monotonic(), "request_timeout"
-                )
-                result = await router.complete(chat, images, deadline)
+                with router.metrics.attempt("gateway"):
+                    if dedicated:
+                        result = await router.complete_listingo(chat, deadline)
+                        if result.upstream != "l1_workbuddy":
+                            if result.upstream == "l2_official":
+                                router.metrics.count("listingo", "paid_fallbacks")
+                            router.notify_listingo("unexpected_route")
+                            raise GatewayError(503, "route_blocked", "Unexpected upstream")
+                    else:
+                        images = await router.prepare(chat, deadline)
+                        result = await router.complete(chat, images, deadline)
             except (Exception, asyncio.CancelledError):
                 if router.recorder:
                     router.recorder.emit("gateway", "failed")
@@ -229,10 +297,20 @@ def create_app(
             return result
 
         reused = False
-        if chat.model == "doubao-gateway" or (
+
+        def on_reuse(kind):
+            router.metrics.count("gateway", kind)
+            if dedicated:
+                router.metrics.count("listingo", kind)
+
+        if (dedicated and not tenant) or ("X-Tenant-ID" in request.headers and not tenant):
+            result = await complete()
+        elif chat.model == "doubao-gateway" or (
             chat.model == "doubao-web-only" and settings.l1_enabled
         ) or chat.model in {"doubao-trae-only", "doubao-workbuddy-only"}:
-            result, reused = await request.app.state.replays.run(key, complete)
+            result, reused = await before_deadline(
+                request.app.state.replays.run(key, complete, cache_errors=not dedicated, on_reuse=on_reuse),
+                deadline - time.monotonic(), "request_timeout")
         else:
             result = await complete()
         data = {
@@ -255,8 +333,7 @@ def create_app(
         }
         if result.profile_id:
             headers["X-Gateway-Profile"] = result.profile_id
-        if result.reply.repair_kind:
-            headers["X-Gateway-JSON-Repair"] = result.reply.repair_kind
+        headers["X-Gateway-JSON-Repair"] = result.reply.repair_kind or "none"
         return JSONResponse(data, headers=headers)
 
     return app

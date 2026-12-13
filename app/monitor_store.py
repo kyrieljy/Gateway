@@ -1,9 +1,10 @@
 """Local gateway metrics and monitor mailbox. No prompts, tokens or raw responses."""
 import asyncio
+import hashlib
 import json
 import logging
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -13,6 +14,24 @@ logger = logging.getLogger("uvicorn.error")
 
 def now():
     return datetime.now(CST)
+
+
+def quota_key(secret):
+    return "listingo_quota:" + hashlib.sha256(secret.encode()).hexdigest()
+
+
+def read_quota(path, secret):
+    if not secret or not Path(path).is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
+            row = db.execute("SELECT v FROM state WHERE k=?", (quota_key(secret),)).fetchone()
+        quota = json.loads(row[0]) if row else None
+        if quota and now().timestamp() - (quota.get("updated_at") or 0) > 600:
+            quota = {"known": False, "updated_at": quota.get("updated_at")}
+        return quota
+    except (sqlite3.Error, ValueError, OSError):
+        return None
 
 
 class Store:
@@ -62,10 +81,12 @@ class Store:
             for channel, outcome, route, count in db.execute(
                 "SELECT channel,outcome,route,count(*) FROM events WHERE day=? GROUP BY 1,2,3", (day,)
             ):
+                if channel not in ("wb", "gateway"):
+                    continue
                 result[channel][1] += count
                 if outcome == "ok":
                     result[channel][0] += count
-                if route:
+                if route in ("fallback", "images"):
                     result[route] += count
         return result
 

@@ -57,6 +57,31 @@ def report(snapshot):
         f"网关　{s['gateway']}\n模型推理　{s['probe']}\n熔断　{s['circuit']}",
         s["tasks"],
     ]
+    accounts = s.get("accounts", [])
+    if len(accounts) > 1:
+        # Send one summary per reporting slot. The management API keeps the full lists.
+        details = []
+        size = 0
+        for item in accounts:
+            lines = [
+                f"{item['label']} · {item['account']} · {item['checkin']}",
+                f"余额 {item['balance']} · 今日入账 {item['income']}",
+                f"已领奖 {len(item['claimed'])} 项 · {item['tasks']}",
+            ]
+            if item["claimed"]:
+                lines.append("领奖　" + "、".join(item["claimed"])[:120])
+            if item["todo"]:
+                lines.append("待办　" + "、".join(t.splitlines()[0] for t in item["todo"])[:120])
+            detail = "\n".join(lines)
+            size += len(detail.encode())
+            if size > 9500:
+                break
+            details.append(detail)
+        sections[1:1] = details
+        if len(details) < len(accounts) or s["todo"]:
+            sections.append("完整账号明细与待办见网关管理接口 /admin/monitor/status")
+        yield card("WorkBuddy 巡检 · " + s["time"], sections, "orange" if s["issues"] else "blue")
+        return
     if s.get("claimed"):
         sections.append("今日自动领奖\n" + "\n".join(s["claimed"]))
     todo = s["todo"]

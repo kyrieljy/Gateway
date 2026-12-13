@@ -36,6 +36,8 @@ Copy-Item .env.example .env
 
 ## WorkBuddy 通道
 
+Listingo 公测使用独立客户端密钥和专用 Sidecar 密钥。访问模型仅限 `doubao-workbuddy-only`，专用通道默认上限 2，受 WorkBuddy 总量约束。管理令牌可访问 `GET /admin/capacity`。详见 [专用通道配置、验收结果与回滚手册](deploy/listingo-v1.md)。普通密钥的自动路由仍可能使用方舟，不得将其作为 Listingo 的备用凭证。
+
 Windows 试点使用通过发布包 SHA-256 校验的 WorkBuddy2API Panel v1.15.3，配置和授权数据放在 `data/workbuddy-sidecar/`。面板只绑定 `127.0.0.1:7863`。在面板授权国内区账号后，创建只允许指定账号分组和验收模型的客户端密钥。
 
 本机重启时以 `data/workbuddy-sidecar` 为工作目录，运行其中固定版本的 `wb2api.exe -config config.json`，使账号和数据目录继续指向本项目。
@@ -108,7 +110,13 @@ Windows 本机可使用项目自己的 Python 运行固定版本 Trae2API-Hub v1
 
 ## WorkBuddy 飞书巡检
 
-独立单实例进程 `python -m app.monitor` 和网关共享一个 SQLite 文件。默认关闭，在本项目 .env 中按 .env.example 配置并重启网关。面板凭据 WORKBUDDY_PANEL_TOKEN 使用此环境的面板管理密钥，与业务密钥分开。多账号必须设置 WORKBUDDY_MONITOR_UID，按指定账号执行签到和成长任务。业务计数、模型探测仍按整个网关和通道统计。飞书自定义机器人使用 FEISHU_WEBHOOK_URL，开启签名校验时还需 FEISHU_WEBHOOK_SECRET。不要打印含密钥的 Compose 展开结果。
+独立单实例进程 `python -m app.monitor` 和网关共享一个 SQLite 文件。默认关闭，在本项目 .env 中按 .env.example 配置并重启网关。面板凭据 WORKBUDDY_PANEL_TOKEN 使用此环境的面板管理密钥，与业务密钥分开。飞书自定义机器人使用 FEISHU_WEBHOOK_URL，开启签名校验时还需 FEISHU_WEBHOOK_SECRET。不要打印含密钥的 Compose 展开结果。
+
+**多账号与新绑定账号**　将 `WORKBUDDY_MONITOR_UID` 留空或设为 `*`，监控进程每轮自动发现面板中的全部账号。旧配置如果指定了 UID，仍只处理该账号。升级为全账号巡检时清空该值并重建监控进程，保留原 SQLite 卷。此后绑定新账号无需重启。此设置不改变 Listingo 的授权分组。
+
+- 首次发现可用的国内个人账号时，在当轮检查签到、接取白名单任务、领取已达标奖励，复查对话后新解锁的奖励。即使早于 07:30 或晚于 20:00 也会处理。后续按北京时间执行日程。禁用或代理不可用的账号只报告异常，国际区及企业账号不做个人签到和成长任务。冷却或暂停选号时跳过自动对话。
+- 保持 `WORKBUDDY_CHECKIN_ENABLED=true` 和 `WORKBUDDY_TASKS_ENABLED=true` 开启签到及自动领奖。`WORKBUDDY_CHAT_TASKS_ENABLED=true` 允许每个符合条件的账号分别执行白名单对话，可能消耗积分。每个账号独立保存签到次数、对话尝试和领奖回执，同日重启、账号重新排序或重新绑定不会重复发起已尝试的对话。
+- 多账号每个报告时段合并发一张卡片，固定编号按首次发现顺序分配。每个账号独立告警和恢复。总余额仅累加本轮刷新成功的值，缺失时标注覆盖账号数。管理接口的 `latest.accounts` 提供最近完整报告的账号明细，`health.accounts` 为最新轮询，`summary` 提供汇总。网关业务统计及模型探测保持全局各一份。
 
 Windows 本地需先启动本项目的 WorkBuddy2API 和网关，在项目根目录单独启动监控进程。容器环境使用下列组合，先确认网关的 WORKBUDDY_BASE_URL 指向 http://workbuddy2api:7863，面板时区为 Asia/Shanghai，积分流水开启，面板自身的签到和成长定时器关闭。对同一账号只运行一套调度。
 
@@ -119,7 +127,7 @@ docker compose -f docker-compose.yml -f deploy/workbuddy.compose.yml -f deploy/m
 
 以上启动命令假设 WorkBuddy 侧车已在同一 Compose 项目运行。监控进程无对外端口。SQLite 挂载在 monitor-data 卷，保留最近 90 个自然日的业务结果，不保存请求和回复正文。主机停机、网络中断或监控进程停止期间无法发出通知。禁用时停止监控服务，移除监控覆盖文件、关闭 WORKBUDDY_MONITOR_ENABLED 并重建网关。
 
-- 北京时间 07:30 起首次轮询签到，失败在下一轮补试一次。每 5 分钟核对账号和余额，08:00、14:00、20:00 真实探测并发卡。错过时段只补最近一次。业务繁忙时跳过推理。业务故障事件约每 3 秒读取一次，重复告警间隔 6 小时，恢复后通知。
+- 已纳入巡检的账号每天北京时间 07:30 起轮询签到，失败在下一轮补试一次。默认每 5 分钟核对账号和余额，08:00、14:00、20:00 真实探测并发卡。错过时段只补最近一次。业务繁忙时跳过通道探测。业务故障事件约每 3 秒读取一次，重复告警间隔 6 小时，恢复后通知。
 - 签到后及三次报告前扫描成长计划。自动领已达标的奖励，接取已核实的常规待办。指定模型和指定专家的单次真实对话任务按白名单执行，每项每日最多尝试一次，可能消耗额度。设置 WORKBUDDY_CHAT_TASKS_ENABLED=false 可保留接取、领奖和待办而停用对话。WORKBUDDY_TASKS_ENABLED=false 仅查询任务。协议、授权、捐赠、关注及未知任务保留人工操作，未解锁或已领奖任务不列入待办。支持范围以面板 v1.15.3 的任务列表和回执为准。
 - 当日入账取面板积分流水，任务奖励以实际回执为准，余额查询失败显示最后一次成功记录。账号在线表示账号资源查询成功，模型可用性另列。实际业务统计从启用记录时开始，按完成日计数，不含探测、任务对话、复用结果或鉴权失败。
 - 管理令牌访问 GET /admin/monitor/status 查看心跳、最近完整报告、最新检查、投递及业务计数。POST /admin/monitor/check、/admin/monitor/checkin、/admin/monitor/test-notify 分别排队巡检并推送、补签和测试通知。HTTP 202 表示已入队，实际执行需监控进程在线。
