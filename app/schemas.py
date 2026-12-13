@@ -2,7 +2,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-Model = Literal["doubao-gateway", "doubao-web-only", "doubao-official-only", "doubao-trae-only", "doubao-workbuddy-only"]
+RESILIENT = "doubao-listingo-resilient"
+Model = Literal["doubao-gateway", "doubao-web-only", "doubao-official-only", "doubao-trae-only", "doubao-workbuddy-only", "doubao-listingo-resilient"]
 MODELS = ("doubao-gateway", "doubao-web-only", "doubao-official-only", "doubao-trae-only", "doubao-workbuddy-only")
 
 

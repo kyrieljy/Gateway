@@ -4,7 +4,7 @@ import httpx
 
 from ..config import Settings
 from ..errors import RateLimited, UpstreamError
-from ..schemas import ChatRequest
+from ..schemas import RESILIENT, ChatRequest
 from .base import UpstreamReply
 
 MAX_REPLY_BYTES = 4 * 1024 * 1024
@@ -20,7 +20,9 @@ class ArkUpstream:
             raise UpstreamError(503, "l2_unconfigured", "Official upstream is unconfigured")
         payload = request.model_dump(mode="json", exclude_none=True)
         payload["model"] = self.settings.l2_model
-        if request.expects_json:
+        if request.model == RESILIENT:
+            payload["service_tier"] = "default"
+        if request.expects_json or request.model == RESILIENT:
             payload["thinking"] = {"type": "disabled"}
         headers = {"Authorization": f"Bearer {self.settings.l2_key}"}
         try:
@@ -42,7 +44,10 @@ class ArkUpstream:
             document = json.loads(body)
             choice = document["choices"][0]
             content = choice["message"]["content"]
-            finish = choice.get("finish_reason") or "stop"
+            finish = choice.get("finish_reason")
+            if request.model == RESILIENT and finish not in ("stop", "content_filter", "length"):
+                raise ValueError()
+            finish = finish or "stop"
             if not isinstance(content, str) or not isinstance(finish, str):
                 raise TypeError()
         except (ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError):

@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 
 from .feishu import card, clean, report, send, task_text
 from .monitor_store import Store, now, quota_key
+from .pool_health import publish_pool
 
 # Only tasks with a real, single chat. Never run the panel's bulk action.
 CHAT_TASKS = {
@@ -29,7 +30,7 @@ ERRORS = {
     "workbuddy_circuit_open": "通道熔断",
     "workbuddy_disabled": "专用通道未配置",
     "workbuddy_no_available_account": "没有可用授权账号",
-    "workbuddy_quota_exhausted": "客户端密钥额度耗尽",
+    "workbuddy_quota_exhausted": "客户端密钥额度耗尽或账号积分不足，请核对",
     "workbuddy_auth_error": "密钥鉴权或模型权限异常",
     "workbuddy_rate_limited": "请求限流",
     "workbuddy_model_unavailable": "模型不可用",
@@ -401,11 +402,21 @@ class Monitor:
         limited = self.store.get("listingo_limited", 0)
         for i, outcome, channel in rows:
             if channel == "listingo":
+                if outcome.startswith("ark_"):
+                    if outcome == "ark_started":
+                        self.alert("listingo_ark", "Listingo 普通任务已切换方舟", time.time())
+                    elif outcome in ("ark_budget_warning", "ark_budget_exhausted"):
+                        self.alert("listingo_budget", "Listingo 方舟预算不足" if outcome == "ark_budget_exhausted"
+                                   else "Listingo 方舟预算使用及预占达到 80%", time.time())
+                    elif outcome in ("ark_disabled", "ark_unavailable", "ark_unsettled"):
+                        self.alert("listingo_billing", "Listingo 方舟不可用或存在待核对账单", time.time())
+                    continue
                 limited = limited + 1 if outcome == "workbuddy_rate_limited" else 0
                 if outcome in ("unexpected_route", "paid_route_blocked"):
                     self.alert(outcome, "Listingo " + ERRORS[outcome], time.time())
                 elif outcome == "ok":
                     self.alert("listingo", None, time.time())
+                    self.alert("listingo_ark", None, time.time())
                 elif outcome in ERRORS and (outcome != "workbuddy_rate_limited" or
                                             limited >= int(self.env.get("MONITOR_FAILURE_THRESHOLD", 3))):
                     self.alert("listingo", "Listingo " + ERRORS[outcome], time.time())
@@ -527,11 +538,17 @@ def main():
     if not all(env.get(k) for k in ("WORKBUDDY_PANEL_TOKEN", "GATEWAY_ADMIN_TOKEN", "FEISHU_WEBHOOK_URL")):
         raise SystemExit("Missing panel, gateway or webhook configuration")
     store = Store(env.get("MONITOR_DB", "data/monitor/state.db"))
-    with httpx.Client(trust_env=False) as client, ThreadPoolExecutor(max_workers=1) as pool:
+    with httpx.Client(trust_env=False) as client, ThreadPoolExecutor(max_workers=2) as pool:
         monitor = Monitor(store, client, env)
         job = None
+        snapshot = None
         while True:
             try:
+                if env.get("LISTINGO_ARK_FAILOVER_ENABLED", "").lower() in {"1", "true"}:
+                    if snapshot is None or snapshot.done():
+                        if snapshot and snapshot.exception():
+                            logging.warning("Pool evidence unavailable: %s", type(snapshot.exception()).__name__)
+                        snapshot = pool.submit(publish_pool, monitor)
                 monitor.events()
                 if job is None or job.done():
                     if job and job.exception():

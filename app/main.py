@@ -16,11 +16,12 @@ from starlette.requests import ClientDisconnect
 
 from .config import Settings
 from .errors import GatewayError
+from .failover import Failover, REASONS, authorized
 from .media import MAX_BODY_BYTES
 from .monitor_store import Recorder, Store, now, read_quota
 from .replay import ReplayWindow
 from .router import GatewayRouter, before_deadline
-from .schemas import MODELS, ChatRequest
+from .schemas import MODELS, RESILIENT, ChatRequest
 from .upstreams.base import WebUpstream
 from .upstreams.l1_trae_http import TraeUpstream
 from .upstreams.l1_workbuddy_http import WorkBuddyUpstream
@@ -36,6 +37,8 @@ async def forward_id(request: httpx.Request):
 
 
 def require_token(request: Request, tokens: tuple[str, ...]) -> bytes:
+    if len(request.headers.getlist("authorization")) != 1:
+        raise GatewayError(401, "unauthorized", "One Bearer token is required")
     scheme, _, token = request.headers.get("authorization", "").partition(" ")
     provided = token.encode("utf-8")
     if scheme.lower() != "bearer" or not any(
@@ -128,6 +131,9 @@ def create_app(
             dedicated = WorkBuddyUpstream(settings, workbuddy_client, key=settings.listingo_workbuddy_key) \
                 if settings.listingo_workbuddy_key else None
             app.state.router = GatewayRouter(settings, ArkUpstream(settings, client), l1, trae, workbuddy, dedicated)
+            app.state.failover = Failover(app.state.router)
+            if settings.ark_enabled:
+                await asyncio.to_thread(app.state.failover.budget.initialize)
             recorder = Recorder(settings.monitor_db) if settings.monitor_db else None
             app.state.router.recorder = recorder
             writer = asyncio.create_task(recorder.run()) if recorder else None
@@ -184,6 +190,7 @@ def create_app(
     async def capacity(request: Request):
         require_token(request, (settings.admin_token,))
         result = request.app.state.router.capacity()
+        result["channels"]["listingo_ark"] = await request.app.state.failover.capacity()
         quota = None
         if settings.monitor_db:
             quota = await asyncio.to_thread(read_quota, settings.monitor_db, settings.listingo_workbuddy_key)
@@ -241,8 +248,10 @@ def create_app(
 
     @app.get("/v1/models")
     async def models(request: Request):
-        _, dedicated = client_identity(request, settings)
+        token, dedicated = client_identity(request, settings)
         allowed = ("doubao-workbuddy-only",) if dedicated else MODELS
+        if dedicated and authorized(settings, token):
+            allowed += (RESILIENT,)
         return {
             "object": "list",
             "data": [{"id": model, "object": "model", "created": 0, "owned_by": "doubao-gateway"} for model in allowed],
@@ -262,7 +271,18 @@ def create_app(
                                               deadline - time.monotonic(), "request_timeout")
         except ClientDisconnect:
             raise GatewayError(400, "client_disconnected", "Request body was interrupted") from None
-        if dedicated and chat.model != "doubao-workbuddy-only":
+        resilient = chat.model == RESILIENT
+        task_types = request.headers.getlist("X-Listingo-Task-Type")
+        if dedicated and task_types and (len(task_types) != 1 or task_types[0] not in {"ordinary", "hosted", "auxiliary"}):
+            raise GatewayError(400, "invalid_request", "Invalid task type")
+        if resilient and (not dedicated or not authorized(settings, token) or task_types != ["ordinary"]
+                          or not re.fullmatch("[0-9a-fA-F]{64}", tenant)):
+            router.metrics.count("listingo", "forbidden")
+            raise GatewayError(403, "model_not_allowed", "Resilient model requires an authorized ordinary task")
+        if dedicated:
+            policy = "v2" if resilient else "v1"
+            key = hashlib.sha256(f"{policy}/{chat.model}/{task_types[0] if task_types else '-'}/".encode() + key).digest()
+        if dedicated and not resilient and chat.model != "doubao-workbuddy-only":
             router.metrics.count("listingo", "forbidden")
             if chat.model in {"doubao-official-only", "doubao-gateway"}:
                 router.notify_listingo("paid_route_blocked")
@@ -273,8 +293,13 @@ def create_app(
             try:
                 with router.metrics.attempt("gateway"):
                     if dedicated:
-                        result = await router.complete_listingo(chat, deadline)
-                        if result.upstream != "l1_workbuddy":
+                        if resilient:
+                            result = await request.app.state.failover.complete(
+                                chat, deadline, token, key, request.state.request_id)
+                        else:
+                            result = await router.complete_listingo(chat, deadline)
+                        if not ((result.upstream == "l1_workbuddy" and result.reason == "none") or
+                                (resilient and result.upstream == "l2_official" and result.reason in REASONS)):
                             if result.upstream == "l2_official":
                                 router.metrics.count("listingo", "paid_fallbacks")
                             router.notify_listingo("unexpected_route")
@@ -305,7 +330,7 @@ def create_app(
 
         if (dedicated and not tenant) or ("X-Tenant-ID" in request.headers and not tenant):
             result = await complete()
-        elif chat.model == "doubao-gateway" or (
+        elif resilient or chat.model == "doubao-gateway" or (
             chat.model == "doubao-web-only" and settings.l1_enabled
         ) or chat.model in {"doubao-trae-only", "doubao-workbuddy-only"}:
             result, reused = await before_deadline(

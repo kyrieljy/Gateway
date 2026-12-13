@@ -11,10 +11,10 @@ from typing import Awaitable, TypeVar
 from .capacity import Capacity, ImagePool
 from .circuit_breaker import CircuitBreaker
 from .config import Settings
-from .errors import GatewayError, InvalidJSON, NeedsLogin, RateLimited, SiteLimited, UpstreamError
+from .errors import CredentialRejected, GatewayError, InvalidJSON, NeedsLogin, RateLimited, SiteLimited, UpstreamError
 from .media import PreparedImage, prepare_images
 from .sanitizer import clean_with_repair
-from .schemas import ChatRequest
+from .schemas import ChatRequest, RESILIENT
 from .upstreams.base import OfficialUpstream, ProfiledUpstream, UpstreamReply, WebUpstream
 
 T = TypeVar("T")
@@ -167,7 +167,9 @@ class GatewayRouter:
             "workbuddy", listingo if settings.workbuddy_enabled and settings.listingo_workbuddy_key
             and settings.listingo_api_keys else None,
             settings.listingo_concurrency, settings.workbuddy_timeout, settings.workbuddy_supports_vision,
-            CircuitBreaker(settings.workbuddy_cooldown, threshold=settings.workbuddy_failure_threshold),
+            CircuitBreaker(settings.ark_cooldown if settings.ark_enabled else settings.workbuddy_cooldown,
+                           threshold=max(3, settings.workbuddy_failure_threshold) if settings.ark_enabled
+                           else settings.workbuddy_failure_threshold),
         )
         self.model_blocks = {}
         self.transport_circuit = CircuitBreaker(settings.workbuddy_cooldown,
@@ -358,6 +360,8 @@ class GatewayRouter:
             profile.maintenance = False
 
     async def complete(self, request: ChatRequest, images: tuple[PreparedImage, ...], deadline: float) -> Result:
+        if request.model == RESILIENT:
+            raise GatewayError(403, "model_not_allowed", "Private route only")
         if request.model == "doubao-official-only":
             return await self._official(request, deadline)
         if request.model == "doubao-web-only":
@@ -550,13 +554,18 @@ class GatewayRouter:
                 if dedicated and error.code == "workbuddy_auth_error":
                     lane.circuit.require_login()
                     lane.epoch += 1
-                elif dedicated and error.code in {"workbuddy_quota_exhausted", "workbuddy_no_available_account"}:
+                elif (dedicated and (not self.settings.ark_enabled or isinstance(error, CredentialRejected))
+                      and error.code in {"workbuddy_quota_exhausted", "workbuddy_no_available_account"}):
                     lane.circuit.failure(force_open=True)
                     if error.retry_after:
                         lane.circuit.open_until = monotonic() + error.retry_after
                     lane.epoch += 1
                 elif dedicated and error.code == "workbuddy_model_unavailable":
                     self.model_blocks[model] = monotonic() + (error.retry_after or self.settings.workbuddy_cooldown)
+                # A pool cooldown, key quota or malformed answer is not a service outage.
+                elif dedicated and error.code not in {"workbuddy_network_error", "workbuddy_timeout",
+                                                      "workbuddy_unavailable"}:
+                    lane.circuit.success()
                 elif error.code not in {"invalid_json", "upstream_content_filtered", "workbuddy_busy",
                                         f"{name}_request_rejected", "workbuddy_model_unavailable"}:
                     lane.circuit.failure()

@@ -36,7 +36,7 @@ Copy-Item .env.example .env
 
 ## WorkBuddy 通道
 
-Listingo 公测使用独立客户端密钥和专用 Sidecar 密钥。访问模型仅限 `doubao-workbuddy-only`，专用通道默认上限 2，受 WorkBuddy 总量约束。管理令牌可访问 `GET /admin/capacity`。详见 [专用通道配置、验收结果与回滚手册](deploy/listingo-v1.md)。普通密钥的自动路由仍可能使用方舟，不得将其作为 Listingo 的备用凭证。
+Listingo 公测使用独立客户端密钥和专用 Sidecar 密钥。默认仅提供 `doubao-workbuddy-only`，专用通道默认上限 2，受 WorkBuddy 总量约束。管理令牌可访问 `GET /admin/capacity`。详见 [V1 专用通道](deploy/listingo-v1.md) 和 [V2 普通任务容灾](deploy/listingo-v2.md)。只有单独获准的普通任务可用 `doubao-listingo-resilient`。普通密钥的自动路由仍可能使用方舟，不得将其作为 Listingo 的备用凭证。
 
 Windows 试点使用通过发布包 SHA-256 校验的 WorkBuddy2API Panel v1.15.3，配置和授权数据放在 `data/workbuddy-sidecar/`。面板只绑定 `127.0.0.1:7863`。在面板授权国内区账号后，创建只允许指定账号分组和验收模型的客户端密钥。
 

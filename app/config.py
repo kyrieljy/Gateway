@@ -96,6 +96,16 @@ class Settings:
     listingo_api_keys: tuple[str, ...] = field(default=(), repr=False)
     listingo_workbuddy_key: str = field(default="", repr=False)
     listingo_concurrency: int = 2
+    ark_enabled: bool = False
+    ark_clients: tuple[str, ...] = ()
+    ark_concurrency: int = 2
+    ark_daily_cny: str = "0"
+    ark_price_model: str = ""
+    ark_input_per_million: str = ""
+    ark_output_per_million: str = ""
+    ark_input_bound: int = 0
+    ark_output_bound: int = 0
+    ark_cooldown: int = 60
 
     def __post_init__(self) -> None:
         if not self.api_keys or not all(self.api_keys) or not self.admin_token:
@@ -112,6 +122,9 @@ class Settings:
             raise ValueError("Listingo requires distinct client and Sidecar credentials")
         if self.listingo_concurrency < 1:
             raise ValueError("Listingo concurrency must be positive")
+        if (self.ark_concurrency < 1 or self.ark_cooldown < 1
+                or any(not re.fullmatch("[0-9a-f]{64}", item) for item in self.ark_clients)):
+            raise ValueError("Invalid Listingo failover settings")
         validate_profiles(self.profiles)
         if bool(self.l2_key) != bool(self.l2_model):
             raise ValueError("Configure L2_API_KEY and L2_MODEL together")
@@ -171,6 +184,16 @@ class Settings:
             listingo_api_keys=tuple(k.strip() for k in env.get("LISTINGO_API_KEYS", "").split(",") if k.strip()),
             listingo_workbuddy_key=env.get("LISTINGO_WORKBUDDY_API_KEY", "").strip(),
             listingo_concurrency=int(env.get("LISTINGO_MAX_CONCURRENCY", "2")),
+            ark_enabled=env.get("LISTINGO_ARK_FAILOVER_ENABLED", "").lower() in {"1", "true"},
+            ark_clients=tuple(v.strip() for v in env.get("LISTINGO_ARK_CLIENT_SHA256", "").split(",") if v.strip()),
+            ark_concurrency=int(env.get("LISTINGO_ARK_MAX_CONCURRENCY", "2")),
+            ark_daily_cny=env.get("LISTINGO_ARK_DAILY_CNY", "0"),
+            ark_price_model=env.get("LISTINGO_ARK_PRICE_MODEL", "").strip(),
+            ark_input_per_million=env.get("LISTINGO_ARK_INPUT_CNY_PER_MILLION", ""),
+            ark_output_per_million=env.get("LISTINGO_ARK_OUTPUT_CNY_PER_MILLION", ""),
+            ark_input_bound=int(env.get("LISTINGO_ARK_MAX_INPUT_TOKENS", "0")),
+            ark_output_bound=int(env.get("LISTINGO_ARK_MAX_OUTPUT_TOKENS", "0")),
+            ark_cooldown=int(env.get("LISTINGO_ARK_CB_COOLDOWN_SECONDS", "60")),
             l2_url=env.get("L2_BASE_URL", cls.l2_url).strip(),
             l2_key=env.get("L2_API_KEY", "").strip(),
             l2_model=env.get("L2_MODEL", "").strip(),

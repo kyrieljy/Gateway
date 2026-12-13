@@ -4,7 +4,7 @@ from time import monotonic
 import httpx
 
 from ..config import Settings
-from ..errors import UpstreamError
+from ..errors import CredentialRejected, UnsentTimeout, UpstreamError
 from ..media import PreparedImage
 from ..schemas import ChatRequest
 from .base import UpstreamReply
@@ -24,8 +24,10 @@ def error_from(status: int, error: dict, retry_after: str = "") -> UpstreamError
     if (code in ("content_filter", "content_blocked", "content_policy_violation", "content_policy_rejected")
             or kind in ("content_filter", "content_policy_violation", "content_policy_rejected")):
         return UpstreamError(422, "upstream_content_filtered", "Upstream filtered the response")
-    if code in ("key_quota_exceeded", "insufficient_quota", "quota_exhausted", "insufficient_credits"):
-        return UpstreamError(429, "workbuddy_quota_exhausted", "WorkBuddy client quota is exhausted", retry_after=delay)
+    if code == "key_quota_exceeded":
+        return CredentialRejected(429, "workbuddy_quota_exhausted", "WorkBuddy client quota is exhausted", retry_after=delay)
+    if code in ("insufficient_credits", "insufficient_quota", "quota_exhausted"):
+        return UpstreamError(429, "workbuddy_quota_exhausted", "WorkBuddy quota is exhausted", retry_after=delay)
     if code in ("model_unavailable", "model_locked"):
         return UpstreamError(503, "workbuddy_model_unavailable", "WorkBuddy model is unavailable", retry_after=delay)
     if code in ("upstream_busy", "queue_full"):
@@ -35,10 +37,10 @@ def error_from(status: int, error: dict, retry_after: str = "") -> UpstreamError
     if (status in {401, 403} or code in ("key_disabled", "key_expired", "key_deleted", "model_not_allowed",
                                         "invalid_api_key", "target_not_allowed")
             or kind in ("authentication_error", "permission_error")):
-        return UpstreamError(502, "workbuddy_auth_error", "WorkBuddy authentication or model access failed")
+        return CredentialRejected(502, "workbuddy_auth_error", "WorkBuddy authentication or model access failed")
     if status == 429 or kind == "rate_limit_error" or code == "rate_limit_exceeded":
         return UpstreamError(429, "workbuddy_rate_limited", "WorkBuddy rate limit reached", retry_after=delay or 30)
-    if status == 408 or status == 504:
+    if status in (408, 504) or code == "upstream_timeout":
         return UpstreamError(504, "workbuddy_timeout", "WorkBuddy timed out")
     if status >= 500:
         return UpstreamError(503, "workbuddy_unavailable", "WorkBuddy upstream is unavailable",
@@ -90,6 +92,10 @@ class WorkBuddyUpstream:
                         first_content_deadline=monotonic() + self.settings.workbuddy_first_content_timeout,
                     )
                 return parse_document(await read_body(response, CHANNEL))
+        except httpx.ConnectTimeout:
+            raise UnsentTimeout(504, "workbuddy_timeout", "WorkBuddy connection timed out") from None
+        except httpx.PoolTimeout:
+            raise error_from(503, {"code": "upstream_busy"}) from None
         except httpx.TimeoutException:
             raise error_from(408, {}) from None
         except httpx.RequestError:

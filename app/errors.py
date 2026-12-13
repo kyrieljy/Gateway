@@ -11,6 +11,14 @@ class UpstreamError(GatewayError):
     pass
 
 
+class UnsentTimeout(UpstreamError):
+    """Connection establishment failed before the HTTP request could be sent."""
+
+
+class CredentialRejected(UpstreamError):
+    """Sidecar key or model policy, never an account pool outage."""
+
+
 class InvalidJSON(UpstreamError):
     def __init__(self):
         super().__init__(502, "invalid_json", "Upstream did not return a complete JSON object")

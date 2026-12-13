@@ -70,6 +70,9 @@ class ReplayWindow:
         error = task.exception()
         if error is None:
             result = task.result()
+            # Paid failover is shared in flight only. Recheck health and budget on later calls.
+            if not cache_errors and result.upstream == "l2_official":
+                return
             if len(result.reply.content) <= MAX_CACHED_REPLY_CHARS:
                 entry.result = result
                 entry.expires = now + REPLAY_SECONDS
