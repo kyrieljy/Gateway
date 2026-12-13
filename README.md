@@ -106,7 +106,7 @@ Windows 本机可使用项目自己的 Python 运行固定版本 Trae2API-Hub v1
 
 ## Listingo 接入与部署
 
-见 [上线与回滚手册](deploy/README.md)。
+见 [V3 三级容灾与联调交接](deploy/listingo-v3.md) 和 [上线与回滚手册](deploy/README.md)。Listingo 普通任务按 WorkBuddy、火山方舟、胜算云顺序容灾，托管与辅助任务只走 WorkBuddy。胜算云默认关闭，独立预算每天 10 元，专线三路合计最多 12 并发。关闭方舟不能关闭已启用的胜算云。
 
 ## WorkBuddy 飞书巡检
 
