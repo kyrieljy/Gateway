@@ -1,0 +1,23 @@
+# Opt-in candidate only. Check effective service names and peak usage first.
+x-guard: &guard
+  security_opt: [no-new-privileges:true]
+  logging:
+    driver: json-file
+    options: {max-size: "20m", max-file: "5"}
+services:
+  doubao-gateway:
+    <<: *guard
+    cpus: 1.0
+    mem_limit: 1536m
+    pids_limit: 512
+  workbuddy-monitor:
+    <<: *guard
+    cpus: 0.25
+    mem_limit: 256m
+    pids_limit: 96
+    cap_drop: [ALL]
+  workbuddy2api:
+    <<: *guard
+    cpus: 0.50
+    mem_limit: 512m
+    pids_limit: 256

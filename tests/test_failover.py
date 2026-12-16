@@ -214,6 +214,7 @@ def test_budget_race_restart_and_rollover(tmp_path, monkeypatch):
     monkeypatch.setattr(ark_budget, "now", lambda: tomorrow)
     budget = ArkBudget(s)
     assert budget.status()["remaining_cny"] == 0
+    assert budget.reconciliation_status() == dict(known=True, unresolved=1, overdue=1, prior_days=1)
     assert not budget.settle(winners[0], None, 1000)
     assert budget.settle(winners[0], USE, 1000)
     assert budget.status()["remaining_cny"] == .004

@@ -82,6 +82,23 @@ class PaidBudget:
         spent = db.execute(f"SELECT coalesce(sum(spent),0) FROM listingo_{self.provider} WHERE day=?", (day,)).fetchone()[0]
         return held, spent
 
+    def reconciliation_status(self):
+        # Dedicated administrator view. Do not expose trace IDs or read client data.
+        unknown = dict(known=False, unresolved=None, overdue=None, prior_days=None)
+        if not self.configured or self.failed:
+            return unknown
+        try:
+            with self.connect() as db:
+                moment = now()
+                count, overdue, prior = db.execute(
+                    f"SELECT count(*),count(CASE WHEN started<=? THEN 1 END),"
+                    f"count(CASE WHEN day<? THEN 1 END) FROM listingo_{self.provider} WHERE spent IS NULL",
+                    (moment.timestamp()-900, moment.date().isoformat())
+                ).fetchone()
+            return dict(known=True, unresolved=count, overdue=overdue, prior_days=prior)
+        except (sqlite3.Error, OSError):
+            return unknown
+
     def status(self):
         base = dict(daily_cny=self.daily / UNIT, known=False, reserved_cny=None, spent_cny=None, remaining_cny=None)
         if not self.configured or self.failed:

@@ -4,6 +4,7 @@ import logging
 import re
 import secrets
 import time
+from collections import Counter
 from contextvars import ContextVar
 from contextlib import asynccontextmanager
 from uuid import uuid4
@@ -159,6 +160,9 @@ def create_app(
 
     app = FastAPI(title="ModelGateway", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
+    # Bounded dimensions only, no request data, secrets, IPs or tenant identifiers.
+    security_counts = Counter()
+
     @app.middleware("http")
     async def request_metadata(request: Request, call_next):
         request.state.started = time.monotonic()
@@ -168,6 +172,16 @@ def create_app(
             response = await call_next(request)
         finally:
             request_id.reset(context)
+        if request.url.path.startswith(("/v1/", "/admin/", "/status")):
+            response.headers["Cache-Control"] = "private, no-store"
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            if response.status_code in (401, 403, 429):
+                security_counts[str(response.status_code)] += 1
+            if request.url.path == "/v1/chat/completions" and request.method == "POST":
+                group = getattr(request.state, "security_group", "unauthenticated")
+                security_counts[group] += 1
+                if response.headers.get("X-Gateway-Reused") == "true":
+                    security_counts["reused"] += 1
         response.headers["X-Request-ID"] = request.state.request_id
         response.headers["X-Gateway-Latency-Ms"] = str(int((time.monotonic() - request.state.started) * 1000))
         return response
@@ -175,7 +189,7 @@ def create_app(
     @app.exception_handler(GatewayError)
     async def gateway_error(request: Request, error: GatewayError):
         if error.status >= 500:
-            logger.warning("Gateway request %s failed: HTTP %s %s (%s)", request.state.request_id, error.status, error.code, error)
+            logger.warning("Gateway request %s failed: HTTP %s %s", request.state.request_id, error.status, error.code)
         headers = {"WWW-Authenticate": "Bearer"} if error.status == 401 else {}
         if error.retry_after is not None:
             headers["Retry-After"] = str(error.retry_after)
@@ -194,6 +208,16 @@ def create_app(
     async def status(request: Request):
         require_token(request, (settings.admin_token,))
         return request.app.state.router.status()
+
+    @app.get("/admin/security/overview")
+    def security_overview(request: Request):
+        require_token(request, (settings.admin_token,))
+        failover = request.app.state.failover
+        return {"mode": "observe", "since_start": dict(security_counts),
+                "reconciliation": {"ark": failover.budget.reconciliation_status(),
+                                   "shengsuanyun": failover.ssy_budget.reconciliation_status()},
+                "listingo_budgets": {"ark": failover.budget.status(),
+                                     "shengsuanyun": failover.ssy_budget.status()}}
 
     @app.get("/admin/capacity")
     async def capacity(request: Request):
@@ -269,6 +293,7 @@ def create_app(
     @app.post("/v1/chat/completions")
     async def completion(request: Request):
         token, dedicated = client_identity(request, settings)
+        request.state.security_group = "dedicated" if dedicated else "general"
         router = request.app.state.router
         tenant = identifier(request, "X-Tenant-ID")
         deadline = request.state.started + min(settings.total_timeout, 210)
